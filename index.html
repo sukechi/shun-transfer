@@ -23,7 +23,11 @@
   .step { color: #7ee2a8; font-size: 13px; font-weight: 700; letter-spacing: .05em; }
   .qr { background: #fff; border-radius: 12px; padding: 10px; max-width: 420px; margin: 10px auto; }
   .qr svg { display: block; width: 100%; height: auto; }
-  .room-code { font-size: 44px; font-weight: 800; letter-spacing: .18em; text-align: center; margin: 6px 0 2px; color: #7cc4ff; }
+  .room-code { font-size: 20px; font-weight: 700; letter-spacing: .14em; text-align: center; margin: 2px 0 2px; color: #9fb0c3; }
+  .scan-main { width: 100%; padding: 22px 10px; font-size: 20px; }
+  .manual-toggle { text-align: center; margin-top: 14px; }
+  button.linklike { background: none; color: #9fb0c3; font-size: 13px; font-weight: 400; text-decoration: underline; padding: 6px 10px; }
+  .conn-type { font-size: 12px; color: #9fb0c3; margin: -8px 0 14px 2px; }
   .room-label { text-align: center; color: #9fb0c3; font-size: 13px; margin: 0 0 8px; }
   textarea { width: 100%; min-height: 64px; border-radius: 10px; border: 1px solid #2c415e; background: #0d141f; color: #cfe3ff; padding: 10px; font-size: 12px; word-break: break-all; }
   input[type=text] { width: 100%; padding: 14px; border-radius: 10px; border: 1px solid #2c415e; background: #0d141f; color: #e8ecf1; font-size: 22px; letter-spacing: .2em; text-align: center; text-transform: uppercase; }
@@ -46,8 +50,9 @@
 <div class="wrap">
   <h1>シュン転送</h1>
   <p class="sub">iPhoneとWindowsの間で、ケーブルなしでファイルを直接送れます。受け取る側がQRを出し、送る側がiPhoneの標準カメラで読むだけで接続できます。</p>
-  <div class="privacy">ファイル本体は端末同士の直接通信（DTLSで暗号化）で流れます。接続のきっかけに使う中継（MQTT）を通るのは、接続情報（SDPと候補）だけです。ファイルの内容が外部サーバーを通ることはありません。</div>
+  <div class="privacy">ファイル本体は端末同士の直接通信（DTLSで暗号化）で流れます。直接つながらない場合は中継サーバー（TURN）を経由しますが、通信は暗号化されたままで、中継サーバーはファイルの中身を読めません。接続のきっかけに使う中継（MQTT）を通るのは接続情報だけです。</div>
   <div id="status" class="status">どちらですか？</div>
+  <div id="conn-type" class="conn-type" style="display:none"></div>
 
   <div id="scan-wrap" class="card" style="display:none">
     <h2>QRを読み取っています</h2>
@@ -60,16 +65,21 @@
       <button id="btn-send-mode">送る</button>
       <button id="btn-recv-mode">受け取る</button>
     </div>
-    <p class="note" style="margin-top:14px">受け取る側が先に「受け取る」を押すと、部屋コードとQRが出ます。送る側はiPhoneの標準カメラでそのQRを読むだけです（カメラが使えないPCでも大丈夫です）。大きな動画を送る場合は、受け取る側で保存先フォルダを選んでください。</p>
+    <p class="note" style="margin-top:14px">受け取る側が先に「受け取る」を押すとQRが出ます。送る側はそのQRを読むだけです。同じWi-Fiでなくても、別々のネットワークからつながります。大きな動画を送る場合は、受け取る側で保存先フォルダを選んでください。</p>
   </section>
 
   <section id="panel-send" style="display:none">
     <div class="card" id="send-join">
       <div class="step">STEP 1</div>
-      <h2>部屋に入る</h2>
-      <p class="note">受け取る側の画面に出ている部屋コード（6文字）を入力してください。QRを読んだ場合は自動で入ります。</p>
-      <input type="text" id="room-input" maxlength="8" placeholder="ABC123" autocomplete="off">
-      <div class="row"><button id="join-btn">この部屋に入る</button></div>
+      <h2>QRを読む</h2>
+      <p class="note">受け取る側の画面に出ているQRを、このカメラで読んでください。iPhoneの標準カメラでQRを読んでも同じです。</p>
+      <div class="row"><button id="send-main-scan-btn" class="scan-main">カメラでQRを読む</button></div>
+      <div class="manual-toggle"><button id="btn-manual-toggle" class="linklike">QRが読めないとき</button></div>
+      <div id="manual-join" style="display:none">
+        <p class="note">受け取る側の画面に出ている部屋コード（6文字）を入力してください。</p>
+        <input type="text" id="room-input" maxlength="8" placeholder="ABC123" autocomplete="off">
+        <div class="row"><button id="join-btn">この部屋に入る</button></div>
+      </div>
     </div>
     <div class="card" id="send-step3" style="display:none">
       <div class="step">STEP 2</div>
@@ -105,9 +115,9 @@
       <div class="step">STEP 1</div>
       <h2>このQRを送る側に読ませる</h2>
       <div class="qr" id="recv-qr"></div>
-      <p class="room-label">部屋コード</p>
+      <p class="room-label">部屋コード（QRが読めないとき用）</p>
       <div class="room-code" id="room-display">------</div>
-      <p class="note" style="text-align:center">iPhoneの標準カメラでQRを読むか、部屋コードを送る側に入力してもらってください。</p>
+      <p class="note" style="text-align:center">送る側はQRを読むだけです。同じWi-Fiでなくてもつながります。</p>
     </div>
     <div class="card">
       <div class="step">STEP 2</div>
@@ -139,7 +149,7 @@
     <div class="row home-link"><button id="btn-home2" class="ghost">最初に戻る</button></div>
   </section>
 
-  <p class="note">うまくいかないとき: 両方の端末が同じWi-Fiか確認してください。会社のネットワークで端末同士の通信が禁止されている場合は、スマホのテザリングや自宅Wi-Fiで試してください。大きな動画は、受け取る側で保存先フォルダを選ぶとメモリを圧迫せずに受け取れます（WindowsのChrome / Edge）。フォルダを選ばない場合は、受け取る側のブラウザのダウンロード許可が必要な場合があります。</p>
+  <p class="note">うまくいかないとき: 別々のネットワークでもつながる仕組みですが、会社のネットワークなど制限の強い環境では失敗する場合があります。その場合はスマホのテザリングや自宅Wi-Fiで試してください。大きな動画は、受け取る側で保存先フォルダを選ぶとメモリを圧迫せずに受け取れます（WindowsのChrome / Edge）。フォルダを選ばない場合は、受け取る側のブラウザのダウンロード許可が必要な場合があります。</p>
 </div>
 <script>
 
@@ -433,7 +443,22 @@ function mqttParsePackets(bytes) {
 /*PURE-END*/
 
 const CHUNK_SIZE = 16384;
-const ICE_CONFIG = { iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }], iceCandidatePoolSize: 2 };
+const ICE_CONFIG = {
+  iceServers: [
+    { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+    {
+      urls: [
+        'turns:openrelay.metered.ca:443?transport=tcp',
+        'turn:openrelay.metered.ca:443?transport=tcp',
+        'turn:openrelay.metered.ca:80',
+        'turn:openrelay.metered.ca:443'
+      ],
+      username: 'openrelayproject',
+      credential: 'openrelayproject'
+    }
+  ],
+  iceCandidatePoolSize: 2
+};
 const BROKERS = [
   'wss://mqtt.eclipseprojects.io:443/mqtt',
   'wss://broker.emqx.io:8084/mqtt',
@@ -448,6 +473,7 @@ let scanStream = null, scanTimer = null;
 let mqtt = null, roomCode = null, topics = null;
 let remoteReady = false, pendingCandidates = [], roomClosed = false;
 let brokerIndex = -1, offerCode = null, answeredOffer = false, joinTimer = null, offerWaitResolve = null;
+let connTypeShown = false;
 
 function $(id) { return document.getElementById(id); }
 function setStatus(msg, kind) {
@@ -474,22 +500,47 @@ function showQR(elId, text) {
 function waitIceGathering(p, timeoutMs) {
   return new Promise(resolve => {
     if (p.iceGatheringState === 'complete') return resolve();
-    const to = setTimeout(done, timeoutMs || 4000);
+    const to = setTimeout(done, timeoutMs || 6000);
     function done() { clearTimeout(to); p.removeEventListener('icegatheringstatechange', check); resolve(); }
     function check() { if (p.iceGatheringState === 'complete') done(); }
     p.addEventListener('icegatheringstatechange', check);
   });
 }
 function newPC() {
+  connTypeShown = false;
   const p = new RTCPeerConnection(ICE_CONFIG);
   p.onconnectionstatechange = () => {
     const s = p.connectionState;
-    if (s === 'connected') setStatus('接続できました', 'ok');
+    if (s === 'connected') { setStatus('接続できました', 'ok'); showConnType(); }
     else if (s === 'connecting' || s === 'new') setStatus('接続中…', '');
-    else if (s === 'failed') setStatus('接続に失敗しました。同じWi-Fiか確認して、最初からやり直してください', 'err');
+    else if (s === 'failed') setStatus('接続に失敗しました。最初からやり直してください。ネットワークを変えるとつながる場合があります', 'err');
     else if (s === 'disconnected') setStatus('接続が切れました', 'err');
   };
   return p;
+}
+async function showConnType() {
+  if (connTypeShown || !pc) return;
+  for (let i = 0; i < 6; i++) {
+    try {
+      const stats = await pc.getStats();
+      let pair = null;
+      stats.forEach(r => { if (r.type === 'candidate-pair' && r.state === 'succeeded' && (r.nominated || r.selected)) pair = r; });
+      if (!pair) stats.forEach(r => { if (r.type === 'candidate-pair' && r.state === 'succeeded') pair = r; });
+      if (pair) {
+        const local = stats.get(pair.localCandidateId);
+        const remote = stats.get(pair.remoteCandidateId);
+        const relay = (local && local.candidateType === 'relay') || (remote && remote.candidateType === 'relay');
+        const el = $('conn-type');
+        el.style.display = 'block';
+        el.textContent = relay
+          ? '接続方式: 中継経由（別ネットワーク対応）。通信は暗号化されたままで、中継サーバーは中身を読めません'
+          : '接続方式: 直接接続';
+        connTypeShown = true;
+        return;
+      }
+    } catch (e) { return; }
+    await new Promise(r => setTimeout(r, 800));
+  }
 }
 function setupDC(channel) {
   dc = channel;
@@ -497,6 +548,7 @@ function setupDC(channel) {
   dc.bufferedAmountLowThreshold = 262144;
   dc.onopen = () => {
     setStatus('接続できました。シュンと送れます', 'ok');
+    showConnType();
     closeRoom();
     if (role === 'send') { $('send-step3').style.display = 'block'; $('file-input').disabled = false; $('send-btn').disabled = false; }
     if (role === 'recv') { $('recv-wait').textContent = '接続できました。ファイルが届くのを待っています…'; }
@@ -832,7 +884,7 @@ function startSend(prefillRoom, pinnedBroker) {
     $('room-input').value = prefillRoom;
     joinRoom(prefillRoom, pinnedBroker);
   } else {
-    setStatus('部屋コードを入力してください', '');
+    setStatus('受け取る側のQRを読んでください', '');
   }
 }
 function stopJoinRetry() { if (joinTimer) { clearInterval(joinTimer); joinTimer = null; } }
@@ -946,8 +998,8 @@ async function applyOffer(text) {
   setStatus('旧方式: 受け取る側にこのQRを読ませてください', '');
 }
 
-/* ---- QR scanning (legacy) ---- */
-async function scanQR(onResult) {
+/* ---- QR scanning ---- */
+async function scanQR(onResult, onError) {
   stopScan();
   const wrap = $('scan-wrap');
   wrap.style.display = 'block';
@@ -956,7 +1008,8 @@ async function scanQR(onResult) {
     scanStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
   } catch (e) {
     wrap.style.display = 'none';
-    setStatus('カメラを使えませんでした。コードを貼り付けてください', 'err');
+    if (onError) onError();
+    else setStatus('カメラを使えませんでした。コードを貼り付けてください', 'err');
     return;
   }
   video.srcObject = scanStream;
@@ -991,6 +1044,32 @@ function stopScan() {
   const wrap = $('scan-wrap');
   if (wrap) wrap.style.display = 'none';
 }
+function handleRoomQR(text) {
+  const t = String(text || '').trim();
+  let room = null, pinned = -1;
+  try {
+    const u = new URL(t);
+    room = normalizeRoomCode(u.searchParams.get('room') || '');
+    const b = u.searchParams.get('b');
+    pinned = (b !== null && /^\d+$/.test(b)) ? parseInt(b, 10) : -1;
+  } catch (e) {}
+  if (!room) room = normalizeRoomCode(t);
+  if (room) {
+    $('room-input').value = room;
+    joinRoom(room, pinned);
+    return;
+  }
+  if (/^SHUN1\./.test(t)) {
+    $('legacy-send').style.display = 'block';
+    applyOffer(t);
+    return;
+  }
+  setStatus('このQRはシュン転送のQRではないようです。受け取る側のQRを読んでください', 'err');
+}
+function openManualJoin() {
+  $('manual-join').style.display = 'block';
+  $('btn-manual-toggle').textContent = '部屋コード入力を閉じる';
+}
 function copyCode(id) {
   const el = $(id);
   el.select();
@@ -1016,6 +1095,19 @@ function init() {
   $('btn-home1').addEventListener('click', () => location.href = location.pathname);
   $('btn-home2').addEventListener('click', () => location.href = location.pathname);
   $('join-btn').addEventListener('click', guard(async () => joinRoom($('room-input').value)));
+  $('send-main-scan-btn').addEventListener('click', () => scanQR(
+    t => guard(handleRoomQR)(t),
+    () => {
+      openManualJoin();
+      setStatus('カメラを使えませんでした。下の部屋コード入力から入ってください', 'err');
+    }
+  ));
+  $('btn-manual-toggle').addEventListener('click', () => {
+    const m = $('manual-join');
+    const open = m.style.display !== 'block';
+    m.style.display = open ? 'block' : 'none';
+    $('btn-manual-toggle').textContent = open ? '部屋コード入力を閉じる' : 'QRが読めないとき';
+  });
   $('btn-legacy-send').addEventListener('click', () => {
     $('legacy-send').style.display = 'block';
     if (mqtt) { mqtt.close(); mqtt = null; }
