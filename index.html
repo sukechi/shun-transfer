@@ -60,7 +60,7 @@
       <button id="btn-send-mode">送る</button>
       <button id="btn-recv-mode">受け取る</button>
     </div>
-    <p class="note" style="margin-top:14px">受け取る側が先に「受け取る」を押すと、部屋コードとQRが出ます。送る側はiPhoneの標準カメラでそのQRを読むだけです（カメラが使えないPCでも大丈夫です）。</p>
+    <p class="note" style="margin-top:14px">受け取る側が先に「受け取る」を押すと、部屋コードとQRが出ます。送る側はiPhoneの標準カメラでそのQRを読むだけです（カメラが使えないPCでも大丈夫です）。大きな動画を送る場合は、受け取る側で保存先フォルダを選んでください。</p>
   </section>
 
   <section id="panel-send" style="display:none">
@@ -112,7 +112,9 @@
     <div class="card">
       <div class="step">STEP 2</div>
       <h2>ファイルを受け取る</h2>
-      <p class="note" id="recv-wait">送る側が部屋に入ると自動で接続します。届いたファイルは自動でダウンロードされます。</p>
+      <p class="note" id="recv-wait">送る側が部屋に入ると自動で接続します。保存先フォルダを選ぶと大きな動画も送れます。選ばない場合は、届いたファイルが自動でダウンロードされます。</p>
+      <div class="row"><button id="btn-choose-folder" class="ghost">保存先フォルダを選ぶ</button></div>
+      <p class="note" id="save-folder-label"></p>
       <div id="recv-progress-wrap" style="display:none">
         <div class="bar-wrap"><div class="bar" id="recv-bar"></div></div>
         <p class="note" id="recv-label"></p>
@@ -137,7 +139,7 @@
     <div class="row home-link"><button id="btn-home2" class="ghost">最初に戻る</button></div>
   </section>
 
-  <p class="note">うまくいかないとき: 両方の端末が同じWi-Fiか確認してください。会社のネットワークで端末同士の通信が禁止されている場合は、スマホのテザリングや自宅Wi-Fiで試してください。大きなファイルは、受け取る側のブラウザのダウンロード許可が必要な場合があります。</p>
+  <p class="note">うまくいかないとき: 両方の端末が同じWi-Fiか確認してください。会社のネットワークで端末同士の通信が禁止されている場合は、スマホのテザリングや自宅Wi-Fiで試してください。大きな動画は、受け取る側で保存先フォルダを選ぶとメモリを圧迫せずに受け取れます（WindowsのChrome / Edge）。フォルダを選ばない場合は、受け取る側のブラウザのダウンロード許可が必要な場合があります。</p>
 </div>
 <script>
 
@@ -216,6 +218,102 @@ function formatBytes(n) {
   if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
   if (n < 1024 * 1024 * 1024) return (n / 1048576).toFixed(1) + ' MB';
   return (n / 1073741824).toFixed(2) + ' GB';
+}
+/* --- Save-to-folder (File System Access API) helpers --- */
+function fsAccessSupported() {
+  return typeof window !== 'undefined' && typeof window.showDirectoryPicker === 'function';
+}
+function sanitizeFileName(name) {
+  let n = String(name == null ? '' : name).replace(/[\/\\:*?"<>|\u0000-\u001f]/g, '_').trim();
+  n = n.replace(/[. ]+$/, '');
+  if (!n || n === '.' || n === '..') n = 'file';
+  const stem = n.split('.')[0].toUpperCase();
+  if (/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/.test(stem)) n = '_' + n;
+  if (n.length > 200) {
+    const dot = n.lastIndexOf('.');
+    if (dot > 0 && n.length - dot <= 20) n = n.slice(0, 200 - (n.length - dot)) + n.slice(dot);
+    else n = n.slice(0, 200);
+  }
+  return n;
+}
+function splitNameExt(name) {
+  const dot = name.lastIndexOf('.');
+  if (dot <= 0) return { base: name, ext: '' };
+  return { base: name.slice(0, dot), ext: name.slice(dot) };
+}
+function candidateName(name, i) {
+  if (i === 0) return name;
+  const parts = splitNameExt(name);
+  return parts.base + ' (' + i + ')' + parts.ext;
+}
+async function uniqueFileHandle(dir, name) {
+  for (let i = 0; i < 1000; i++) {
+    const cand = candidateName(name, i);
+    let exists = false;
+    try {
+      await dir.getFileHandle(cand, { create: false });
+      exists = true;
+    } catch (e) {
+      if (e && e.name === 'TypeMismatchError') exists = true;
+      else if (!e || e.name !== 'NotFoundError') throw e;
+    }
+    if (!exists) {
+      const handle = await dir.getFileHandle(cand, { create: true });
+      return { handle, savedName: cand };
+    }
+  }
+  throw new Error('同名ファイルが多すぎて保存名を決められませんでした');
+}
+function updateSaveFolderUI() {
+  const label = $('save-folder-label');
+  const btn = $('btn-choose-folder');
+  if (!label || !btn) return;
+  if (!fsAccessSupported()) {
+    btn.style.display = 'none';
+    label.textContent = 'このブラウザはフォルダへの直接保存に対応していないため、自動ダウンロードで保存します。大きな動画はWindowsのChrome / Edgeで受け取るのがおすすめです。';
+    return;
+  }
+  btn.style.display = '';
+  btn.textContent = saveDirHandle ? '保存先フォルダを変更する' : '保存先フォルダを選ぶ';
+  label.textContent = saveDirHandle
+    ? '保存先: フォルダ「' + (saveDirHandle.name || '') + '」に直接書き込みます。大きな動画もメモリを圧迫せずに受け取れます。'
+    : '保存先フォルダは未選択です（自動ダウンロードで保存します）。保存先フォルダを選ぶと大きな動画も送れます。';
+}
+async function chooseSaveFolder() {
+  if (!fsAccessSupported()) { updateSaveFolderUI(); return false; }
+  try {
+    const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
+    saveDirHandle = handle;
+    updateSaveFolderUI();
+    setStatus('保存先フォルダ「' + (handle.name || '') + '」を選びました', 'ok');
+    return true;
+  } catch (e) {
+    updateSaveFolderUI();
+    if (e && e.name === 'AbortError') setStatus('フォルダ選択をキャンセルしました。自動ダウンロードで保存します', '');
+    else setStatus('フォルダを選べませんでした（' + (e && e.message ? e.message : e) + '）。自動ダウンロードで保存します', 'err');
+    return false;
+  }
+}
+async function openDiskWriter(state) {
+  const dir = saveDirHandle;
+  if (!dir) return false;
+  try {
+    if (typeof dir.queryPermission === 'function') {
+      const perm = await dir.queryPermission({ mode: 'readwrite' });
+      if (perm !== 'granted') throw new Error('フォルダへの書き込み許可がありません');
+    }
+    const opened = await uniqueFileHandle(dir, sanitizeFileName(state.meta.name));
+    const writable = await opened.handle.createWritable({ keepExistingData: false });
+    state.mode = 'disk';
+    state.fileHandle = opened.handle;
+    state.writable = writable;
+    state.savedName = opened.savedName;
+    state.dirName = dir.name || '';
+    return true;
+  } catch (e) {
+    state.diskError = e;
+    return false;
+  }
 }
 function makeId() {
   const a = new Uint8Array(4);
@@ -343,6 +441,8 @@ const BROKERS = [
 ];
 let pc = null, dc = null, sessionId = null, role = null;
 let recvState = null;
+let recvChain = Promise.resolve();
+let saveDirHandle = null;
 let scanStream = null, scanTimer = null;
 let mqtt = null, roomCode = null, topics = null;
 let remoteReady = false, pendingCandidates = [], roomClosed = false;
@@ -400,47 +500,156 @@ function setupDC(channel) {
     if (role === 'send') { $('send-step3').style.display = 'block'; $('file-input').disabled = false; $('send-btn').disabled = false; }
     if (role === 'recv') { $('recv-wait').textContent = '接続できました。ファイルが届くのを待っています…'; }
   };
-  dc.onclose = () => setStatus('接続が終了しました', '');
+  dc.onclose = () => {
+    setStatus('接続が終了しました', '');
+    if (recvState && recvState.mode === 'disk' && recvState.writable) {
+      const w = recvState.writable;
+      recvState.writable = null;
+      recvState.mode = 'failed';
+      recvState.failureReason = '接続が切れたため受信を中断しました';
+      $('recv-label').textContent = '接続が切れたため受信を中断しました: ' + recvState.meta.name;
+      recvChain = recvChain.then(async () => { try { await w.abort(); } catch (e) {} });
+    }
+  };
   dc.onmessage = onDCMessage;
 }
 function onDCMessage(ev) {
-  if (typeof ev.data === 'string') {
+  const data = ev.data;
+  recvChain = recvChain.then(() => handleDCMessage(data)).catch(e => {
+    setStatus('受信処理でエラーが出ました（' + (e && e.message ? e.message : e) + '）', 'err');
+  });
+}
+async function handleDCMessage(data) {
+  if (typeof data === 'string') {
     let msg;
-    try { msg = JSON.parse(ev.data); } catch (e) { return; }
+    try { msg = JSON.parse(data); } catch (e) { return; }
     if (msg.t === 'meta') {
-      recvState = { meta: msg, chunks: [], received: 0 };
+      recvState = {
+        meta: msg, chunks: [], received: 0, mode: 'memory',
+        writable: null, fileHandle: null, savedName: null, dirName: '',
+        diskBytes: 0, diskError: null, failureReason: null
+      };
       $('recv-progress-wrap').style.display = 'block';
       $('recv-label').textContent = '受信中: ' + msg.name + ' (' + formatBytes(msg.size) + ')';
       updateBar('recv-bar', 0);
+      if (saveDirHandle) {
+        const ok = await openDiskWriter(recvState);
+        if (!ok) {
+          $('recv-label').textContent = 'フォルダへ書き込めないため、メモリ方式で受け取ります: ' + msg.name;
+        }
+      }
     } else if (msg.t === 'done' && recvState && recvState.meta.id === msg.id) {
-      finishReceive();
+      const state = recvState;
+      recvState = null;
+      await finalizeReceive(state);
     }
     return;
   }
   if (!recvState) return;
-  const chunk = new Uint8Array(ev.data);
-  recvState.chunks.push(chunk);
-  recvState.received += chunk.length;
-  const pct = recvState.meta.size ? Math.min(100, recvState.received / recvState.meta.size * 100) : 100;
+  const state = recvState;
+  const chunk = new Uint8Array(data);
+  state.received += chunk.length;
+  const pct = state.meta.size ? Math.min(100, state.received / state.meta.size * 100) : 100;
   updateBar('recv-bar', pct);
-  $('recv-label').textContent = '受信中: ' + recvState.meta.name + ' ' + formatBytes(recvState.received) + ' / ' + formatBytes(recvState.meta.size);
+  $('recv-label').textContent = '受信中: ' + state.meta.name + ' ' + formatBytes(state.received) + ' / ' + formatBytes(state.meta.size) + (state.mode === 'disk' ? '（フォルダへ書き込み中）' : '');
+  if (state.mode === 'disk') {
+    if (chunk.length) {
+      try {
+        await state.writable.write(chunk);
+        state.diskBytes += chunk.length;
+      } catch (e) {
+        await recoverFromDiskError(state, e, chunk);
+      }
+    }
+  } else if (state.mode === 'memory') {
+    state.chunks.push(chunk);
+  }
+  // mode 'failed': discard remaining chunks
 }
-function finishReceive() {
-  const meta = recvState.meta;
-  const data = joinChunks(recvState.chunks);
+async function recoverFromDiskError(state, err, failedChunk) {
+  state.diskError = err;
+  let recovered = false;
+  try {
+    if (state.writable) {
+      try { await state.writable.close(); } catch (e) { /* fall through to read-back check */ }
+    }
+    const f = await state.fileHandle.getFile();
+    const buf = new Uint8Array(await f.arrayBuffer());
+    if (buf.length >= state.diskBytes && buf.length <= state.diskBytes + failedChunk.length) {
+      state.chunks = buf.length ? [buf] : [];
+      const rest = failedChunk.subarray(buf.length - state.diskBytes);
+      if (rest.length) state.chunks.push(rest);
+      recovered = true;
+    }
+  } catch (e) {
+    recovered = false;
+  }
+  state.writable = null;
+  if (recovered) {
+    state.mode = 'memory';
+    $('recv-label').textContent = 'フォルダへの書き込みでエラーが出たため、メモリ方式に切り替えました: ' + state.meta.name;
+    setStatus('書き込みエラーのためメモリ方式に切り替えました（' + (err && err.message ? err.message : err) + '）', 'err');
+  } else {
+    state.mode = 'failed';
+    state.failureReason = 'フォルダへの書き込みに失敗し、受け取り済みデータも復旧できませんでした（' + (err && err.message ? err.message : err) + '）';
+    $('recv-label').textContent = '受信失敗: ' + state.meta.name;
+  }
+}
+function saveMemoryReceive(state, sizeNote) {
+  const meta = state.meta;
+  const data = joinChunks(state.chunks);
   const blob = new Blob([data], { type: meta.type || 'application/octet-stream' });
   const url = URL.createObjectURL(blob);
   const li = document.createElement('li');
   const a = document.createElement('a');
-  a.href = url; a.download = meta.name; a.textContent = meta.name + ' (' + formatBytes(meta.size) + ') を保存';
+  a.href = url; a.download = meta.name; a.textContent = meta.name + ' (' + formatBytes(meta.size) + ') を保存' + (sizeNote || '');
   li.appendChild(a);
   $('recv-list').appendChild(li);
   const auto = document.createElement('a');
   auto.href = url; auto.download = meta.name;
   document.body.appendChild(auto); auto.click(); auto.remove();
   $('recv-label').textContent = '受信完了: ' + meta.name;
+}
+async function finalizeReceive(state) {
+  const meta = state.meta;
+  const sizeNote = state.received === meta.size ? '' : '（サイズ不一致: 受信 ' + formatBytes(state.received) + ' / 予定 ' + formatBytes(meta.size) + '）';
+  if (state.mode === 'disk') {
+    try {
+      await state.writable.close();
+      state.writable = null;
+      const li = document.createElement('li');
+      li.textContent = '保存しました: ' + state.savedName + ' (' + formatBytes(meta.size) + ') → フォルダ「' + state.dirName + '」' + sizeNote;
+      $('recv-list').appendChild(li);
+      $('recv-label').textContent = '受信完了: ' + state.savedName;
+    } catch (e) {
+      let recovered = false;
+      try {
+        const f = await state.fileHandle.getFile();
+        const buf = new Uint8Array(await f.arrayBuffer());
+        if (buf.length === state.diskBytes && state.diskBytes === state.received) {
+          state.chunks = buf.length ? [buf] : [];
+          recovered = true;
+        }
+      } catch (e2) { recovered = false; }
+      if (recovered) {
+        saveMemoryReceive(state, sizeNote);
+      } else {
+        const li = document.createElement('li');
+        li.textContent = '保存失敗: ' + meta.name + ' — フォルダへの保存を完了できませんでした（' + (e && e.message ? e.message : e) + '）';
+        $('recv-list').appendChild(li);
+        $('recv-label').textContent = '受信失敗: ' + meta.name;
+        setStatus('保存に失敗しました: ' + meta.name, 'err');
+      }
+    }
+  } else if (state.mode === 'failed') {
+    const li = document.createElement('li');
+    li.textContent = '受信失敗: ' + meta.name + ' — ' + (state.failureReason || '理由不明') + '。送る側にもう一度送ってもらってください';
+    $('recv-list').appendChild(li);
+    setStatus('受信に失敗しました: ' + meta.name, 'err');
+  } else {
+    saveMemoryReceive(state, sizeNote);
+  }
   updateBar('recv-bar', 100);
-  recvState = null;
   try { dc.send(JSON.stringify({ t: 'ack', id: meta.id })); } catch (e) {}
 }
 function updateBar(id, pct) { $(id).style.width = pct.toFixed(1) + '%'; }
@@ -458,13 +667,13 @@ async function sendFiles(files) {
   for (const file of files) {
     const id = makeId();
     dc.send(JSON.stringify({ t: 'meta', id, name: file.name, size: file.size, type: file.type }));
-    const buf = new Uint8Array(await file.arrayBuffer());
-    const chunks = splitChunks(buf, CHUNK_SIZE);
     let sent = 0;
     $('send-progress-wrap').style.display = 'block';
-    for (const chunk of chunks) {
+    if (file.size === 0) dc.send(new Uint8Array(0));
+    for (let off = 0; off < file.size; off += CHUNK_SIZE) {
       await waitDrain();
       if (dc.readyState !== 'open') { setStatus('送信中に接続が切れました', 'err'); $('send-btn').disabled = false; return; }
+      const chunk = new Uint8Array(await file.slice(off, Math.min(file.size, off + CHUNK_SIZE)).arrayBuffer());
       dc.send(chunk);
       sent += chunk.length;
       updateBar('send-bar', file.size ? sent / file.size * 100 : 100);
@@ -566,6 +775,11 @@ function wireIce() {
 async function startReceive() {
   role = 'recv';
   showPanel('recv');
+  updateSaveFolderUI();
+  if (fsAccessSupported()) {
+    setStatus('保存先フォルダを選んでください（キャンセルすると自動ダウンロードになります）', '');
+    await chooseSaveFolder();
+  }
   roomCode = makeRoomCode();
   topics = roomTopics(roomCode);
   $('room-display').textContent = roomCode;
@@ -796,6 +1010,8 @@ function guard(fn) {
 function init() {
   $('btn-send-mode').addEventListener('click', () => startSend(null));
   $('btn-recv-mode').addEventListener('click', guard(startReceive));
+  $('btn-choose-folder').addEventListener('click', guard(chooseSaveFolder));
+  updateSaveFolderUI();
   $('btn-home1').addEventListener('click', () => location.href = location.pathname);
   $('btn-home2').addEventListener('click', () => location.href = location.pathname);
   $('join-btn').addEventListener('click', guard(async () => joinRoom($('room-input').value)));
