@@ -50,7 +50,7 @@
 <div class="wrap">
   <h1>シュン転送</h1>
   <p class="sub">iPhoneとWindowsの間で、ケーブルなしでファイルを直接送れます。受け取る側がQRを出し、送る側がiPhoneの標準カメラで読むだけで接続できます。</p>
-  <div class="privacy">ファイル本体は端末同士の直接通信（DTLSで暗号化）で流れます。直接つながらない場合は中継サーバー（TURN）を経由しますが、通信は暗号化されたままで、中継サーバーはファイルの中身を読めません。接続のきっかけに使う中継（MQTT）を通るのは接続情報だけです。</div>
+  <div class="privacy">写真・動画は圧縮せず、そのまま送ります。受け取る側で中身が1バイトも変わっていないか照合し、一致したら「中身そのまま（一致確認済み）」と表示します。ファイル本体は端末同士の直接通信（DTLSで暗号化）で流れます。直接つながらない場合は中継サーバー（TURN）を経由しますが、通信は暗号化されたままで、中継サーバーはファイルの中身を読めません。接続のきっかけに使う中継（MQTT）を通るのは接続情報だけです。</div>
   <div id="status" class="status">どちらですか？</div>
   <div id="conn-type" class="conn-type" style="display:none"></div>
 
@@ -461,6 +461,113 @@ function mqttParsePackets(bytes) {
 /*PURE-END*/
 
 const CHUNK_SIZE = 16384;
+
+/* ---- SHA-256 (incremental, pure JS) ---- */
+const SHA256_K = new Int32Array([
+  0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+  0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+  0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+  0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+  0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+]);
+function createSha256() {
+  const H = new Int32Array([0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19]);
+  const W = new Int32Array(64);
+  const block = new Uint8Array(64);
+  let blockLen = 0;
+  let total = 0;
+  function process(bytes, off) {
+    for (let i = 0; i < 16; i++) {
+      const j = off + i * 4;
+      W[i] = (bytes[j] << 24) | (bytes[j + 1] << 16) | (bytes[j + 2] << 8) | bytes[j + 3];
+    }
+    for (let i = 16; i < 64; i++) {
+      const x = W[i - 15], y = W[i - 2];
+      const s0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3);
+      const s1 = ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10);
+      W[i] = (W[i - 16] + s0 + W[i - 7] + s1) | 0;
+    }
+    let a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + SHA256_K[i] + W[i]) | 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) | 0;
+      h = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
+    }
+    H[0] = (H[0] + a) | 0; H[1] = (H[1] + b) | 0; H[2] = (H[2] + c) | 0; H[3] = (H[3] + d) | 0;
+    H[4] = (H[4] + e) | 0; H[5] = (H[5] + f) | 0; H[6] = (H[6] + g) | 0; H[7] = (H[7] + h) | 0;
+  }
+  return {
+    update(data) {
+      if (!data || !data.length) return;
+      total += data.length;
+      let off = 0;
+      if (blockLen > 0) {
+        const take = Math.min(64 - blockLen, data.length);
+        block.set(data.subarray(0, take), blockLen);
+        blockLen += take; off += take;
+        if (blockLen === 64) { process(block, 0); blockLen = 0; }
+      }
+      while (off + 64 <= data.length) { process(data, off); off += 64; }
+      if (off < data.length) { block.set(data.subarray(off), 0); blockLen = data.length - off; }
+    },
+    digestHex() {
+      const hi = Math.floor(total / 536870912);
+      const lo = (total % 536870912) * 8;
+      block[blockLen++] = 0x80;
+      if (blockLen > 56) {
+        while (blockLen < 64) block[blockLen++] = 0;
+        process(block, 0);
+        blockLen = 0;
+      }
+      while (blockLen < 56) block[blockLen++] = 0;
+      block[56] = (hi >>> 24) & 255; block[57] = (hi >>> 16) & 255; block[58] = (hi >>> 8) & 255; block[59] = hi & 255;
+      block[60] = (lo >>> 24) & 255; block[61] = (lo >>> 16) & 255; block[62] = (lo >>> 8) & 255; block[63] = lo & 255;
+      process(block, 0);
+      let hex = '';
+      for (let i = 0; i < 8; i++) hex += (H[i] >>> 0).toString(16).padStart(8, '0');
+      return hex;
+    }
+  };
+}
+function bytesToHex(buf) {
+  const bytes = new Uint8Array(buf);
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, '0');
+  return hex;
+}
+const SHA256_SUBTLE_MAX = 64 * 1024 * 1024;
+async function sha256OfBlobStreaming(blob, onProgress) {
+  const hasher = createSha256();
+  const STEP = 4 * 1024 * 1024;
+  for (let off = 0; off < blob.size; off += STEP) {
+    const chunk = new Uint8Array(await blob.slice(off, Math.min(blob.size, off + STEP)).arrayBuffer());
+    hasher.update(chunk);
+    if (onProgress) onProgress(Math.min(blob.size, off + STEP), blob.size);
+  }
+  return hasher.digestHex();
+}
+async function sha256OfFile(file, onProgress) {
+  if (file.size <= SHA256_SUBTLE_MAX && typeof crypto !== 'undefined' && crypto.subtle && crypto.subtle.digest) {
+    try {
+      const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+      if (onProgress) onProgress(file.size, file.size);
+      return bytesToHex(digest);
+    } catch (e) { /* fall through to streaming */ }
+  }
+  return sha256OfBlobStreaming(file, onProgress);
+}
+function sha256OfChunks(chunks) {
+  const hasher = createSha256();
+  for (const c of chunks) hasher.update(c);
+  return hasher.digestHex();
+}
 const ICE_CONFIG = {
   iceServers: [
     { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
@@ -625,11 +732,12 @@ async function handleDCMessage(data) {
       recvState = {
         meta: msg, chunks: [], received: 0, mode: 'memory',
         writable: null, fileHandle: null, savedName: null, dirName: '',
-        diskBytes: 0, diskError: null, failureReason: null, startedAt: Date.now(), lastLabelAt: 0
+        diskBytes: 0, diskError: null, failureReason: null, startedAt: Date.now(), lastLabelAt: 0,
+        hasher: createSha256()
       };
       acquireWakeLock();
       $('recv-progress-wrap').style.display = 'block';
-      $('recv-label').textContent = '受信中: ' + msg.name + ' (' + formatBytes(msg.size) + ')';
+      $('recv-label').textContent = '受信中: ' + msg.name + ' (' + formatBytes(msg.size) + ')' + (msg.sha256 ? ' 照合コード ' + String(msg.sha256).slice(0, 8) + '…' : '');
       updateBar('recv-bar', 0);
       if (saveDirHandle) {
         const ok = await openDiskWriter(recvState);
@@ -662,12 +770,14 @@ async function handleDCMessage(data) {
       try {
         await state.writable.write(chunk);
         state.diskBytes += chunk.length;
+        state.hasher.update(chunk);
       } catch (e) {
         await recoverFromDiskError(state, e, chunk);
       }
     }
   } else if (state.mode === 'memory') {
     state.chunks.push(chunk);
+    state.hasher.update(chunk);
   }
   // mode 'failed': discard remaining chunks
 }
@@ -684,6 +794,9 @@ async function recoverFromDiskError(state, err, failedChunk) {
       state.chunks = buf.length ? [buf] : [];
       const rest = failedChunk.subarray(buf.length - state.diskBytes);
       if (rest.length) state.chunks.push(rest);
+      state.hasher = createSha256();
+      if (buf.length) state.hasher.update(buf);
+      if (rest.length) state.hasher.update(rest);
       recovered = true;
     }
   } catch (e) {
@@ -700,36 +813,55 @@ async function recoverFromDiskError(state, err, failedChunk) {
     $('recv-label').textContent = '受信失敗: ' + state.meta.name;
   }
 }
-function saveMemoryReceive(state, sizeNote) {
+function saveMemoryReceive(state, note) {
   const meta = state.meta;
   const data = joinChunks(state.chunks);
   const blob = new Blob([data], { type: meta.type || 'application/octet-stream' });
   const url = URL.createObjectURL(blob);
   const li = document.createElement('li');
   const a = document.createElement('a');
-  a.href = url; a.download = meta.name; a.textContent = meta.name + ' (' + formatBytes(meta.size) + ') を保存' + (sizeNote || '');
+  a.href = url; a.download = meta.name; a.textContent = meta.name + ' (' + formatBytes(meta.size) + ') を保存' + (note || '');
   li.appendChild(a);
   $('recv-list').appendChild(li);
   const auto = document.createElement('a');
   auto.href = url; auto.download = meta.name;
   document.body.appendChild(auto); auto.click(); auto.remove();
-  $('recv-label').textContent = '受信完了: ' + meta.name;
+  $('recv-label').textContent = '受信完了: ' + meta.name + (note || '');
 }
 async function finalizeReceive(state) {
   const meta = state.meta;
   const sizeOk = state.received === meta.size;
   const sizeNote = sizeOk ? '' : '（サイズ不一致: 受信 ' + formatBytes(state.received) + ' / 予定 ' + formatBytes(meta.size) + '）';
-  let ackOk = sizeOk;
-  let ackReason = sizeOk ? '' : 'サイズが一致しませんでした（受信 ' + formatBytes(state.received) + ' / 予定 ' + formatBytes(meta.size) + '）';
+  // SHA-256 verification: disk mode hashed while writing, memory mode hashes the received chunks.
+  let receivedHash = null;
+  if (state.mode !== 'failed') {
+    try {
+      receivedHash = state.mode === 'memory' ? sha256OfChunks(state.chunks) : state.hasher.digestHex();
+    } catch (e) { receivedHash = null; }
+  }
+  const expectedHash = meta.sha256 ? String(meta.sha256).toLowerCase() : '';
+  const hashOk = expectedHash ? (receivedHash !== null && receivedHash === expectedHash) : null;
+  const hashNote = hashOk === true ? '（中身そのまま・一致確認済み）' : (hashOk === null && expectedHash ? '（照合できませんでした）' : '');
+  const problems = [];
+  if (!sizeOk) problems.push('サイズが一致しませんでした（受信 ' + formatBytes(state.received) + ' / 予定 ' + formatBytes(meta.size) + '）');
+  if (hashOk === false) problems.push('中身が一致しませんでした（転送中に壊れた可能性があります）');
+  let ackOk = problems.length === 0;
+  let ackReason = problems.join('。');
   if (state.mode === 'disk') {
     try {
       await state.writable.close();
       state.writable = null;
       const li = document.createElement('li');
-      li.textContent = '保存しました: ' + state.savedName + ' (' + formatBytes(meta.size) + ') → フォルダ「' + state.dirName + '」' + sizeNote;
+      if (hashOk === false) {
+        li.textContent = '保存しましたが中身が一致しませんでした: ' + state.savedName + ' — 転送中に壊れた可能性があります。保存したファイルは使わず、送る側にもう一度送ってもらってください';
+        $('recv-label').textContent = '受信失敗（中身不一致）: ' + state.savedName;
+        setStatus('中身が一致しませんでした。送る側にもう一度送ってもらってください', 'err');
+      } else {
+        li.textContent = '保存しました: ' + state.savedName + ' (' + formatBytes(meta.size) + ') → フォルダ「' + state.dirName + '」' + sizeNote + hashNote;
+        $('recv-label').textContent = '受信完了: ' + state.savedName + sizeNote + hashNote;
+        if (!sizeOk) setStatus('受信したサイズが一致しませんでした。送る側にもう一度送ってもらってください', 'err');
+      }
       $('recv-list').appendChild(li);
-      $('recv-label').textContent = '受信完了: ' + state.savedName + sizeNote;
-      if (!sizeOk) setStatus('受信したサイズが一致しませんでした。送る側にもう一度送ってもらってください', 'err');
     } catch (e) {
       let recovered = false;
       try {
@@ -740,8 +872,14 @@ async function finalizeReceive(state) {
           recovered = true;
         }
       } catch (e2) { recovered = false; }
-      if (recovered) {
-        saveMemoryReceive(state, sizeNote);
+      if (recovered && hashOk !== false) {
+        saveMemoryReceive(state, sizeNote + hashNote);
+      } else if (recovered && hashOk === false) {
+        const li = document.createElement('li');
+        li.textContent = '受信失敗: ' + meta.name + ' — 中身が一致しませんでした（転送中に壊れた可能性があります）。送る側にもう一度送ってもらってください';
+        $('recv-list').appendChild(li);
+        $('recv-label').textContent = '受信失敗（中身不一致）: ' + meta.name;
+        setStatus('中身が一致しませんでした。送る側にもう一度送ってもらってください', 'err');
       } else {
         ackOk = false;
         ackReason = 'フォルダへの保存を完了できませんでした';
@@ -759,13 +897,19 @@ async function finalizeReceive(state) {
     li.textContent = '受信失敗: ' + meta.name + ' — ' + (state.failureReason || '理由不明') + '。送る側にもう一度送ってもらってください';
     $('recv-list').appendChild(li);
     setStatus('受信に失敗しました: ' + meta.name, 'err');
+  } else if (hashOk === false) {
+    const li = document.createElement('li');
+    li.textContent = '受信失敗: ' + meta.name + ' — 中身が一致しませんでした（転送中に壊れた可能性があります）。送る側にもう一度送ってもらってください';
+    $('recv-list').appendChild(li);
+    $('recv-label').textContent = '受信失敗（中身不一致）: ' + meta.name;
+    setStatus('中身が一致しませんでした。送る側にもう一度送ってもらってください', 'err');
   } else {
-    saveMemoryReceive(state, sizeNote);
+    saveMemoryReceive(state, sizeNote + hashNote);
     if (!sizeOk) setStatus('受信したサイズが一致しませんでした。送る側にもう一度送ってもらってください', 'err');
   }
   updateBar('recv-bar', 100);
   releaseWakeLock();
-  try { dc.send(JSON.stringify({ t: 'ack', id: meta.id, ok: ackOk, received: state.received, reason: ackReason })); } catch (e) {}
+  try { dc.send(JSON.stringify({ t: 'ack', id: meta.id, ok: ackOk, received: state.received, reason: ackReason, hashOk: hashOk, sha256: receivedHash || '' })); } catch (e) {}
 }
 function updateBar(id, pct) { $(id).style.width = pct.toFixed(1) + '%'; }
 function waitDrain() {
@@ -783,13 +927,23 @@ async function sendFiles(files) {
   let allOk = true;
   for (const file of files) {
     const id = makeId();
-    const ackPromise = waitAck(id, 180000);
-    dc.send(JSON.stringify({ t: 'meta', id, name: file.name, size: file.size, type: file.type }));
+    $('send-progress-wrap').style.display = 'block';
+    updateBar('send-bar', 0);
+    $('send-label').textContent = '中身を確認しています（照合コード計算中）: ' + file.name;
+    let sha256 = '';
+    try {
+      sha256 = await sha256OfFile(file, (done, total) => {
+        updateBar('send-bar', total ? done / total * 100 : 100);
+        $('send-label').textContent = '中身を確認しています: ' + file.name + ' ' + formatBytes(done) + ' / ' + formatBytes(total);
+      });
+    } catch (e) { sha256 = ''; }
+    if (!dc || dc.readyState !== 'open') { setStatus('送信中に接続が切れました', 'err'); releaseWakeLock(); $('send-btn').disabled = false; return; }
+    dc.send(JSON.stringify({ t: 'meta', id, name: file.name, size: file.size, type: file.type, sha256 }));
     let sent = 0;
     const startedAt = Date.now();
     let lastLabelAt = 0;
-    $('send-progress-wrap').style.display = 'block';
-    $('send-label').textContent = '送信中: ' + file.name + '（転送中は画面を閉じたり他のアプリに切り替えたりしないでください）';
+    updateBar('send-bar', 0);
+    $('send-label').textContent = '送信中: ' + file.name + (sha256 ? '（照合コード ' + sha256.slice(0, 8) + '…）' : '') + '（転送中は画面を閉じたり他のアプリに切り替えたりしないでください）';
     if (file.size === 0) dc.send(new Uint8Array(0));
     for (let off = 0; off < file.size; off += CHUNK_SIZE) {
       await waitDrain();
@@ -803,16 +957,17 @@ async function sendFiles(files) {
         $('send-label').textContent = '送信中: ' + file.name + ' ' + formatBytes(sent) + ' / ' + formatBytes(file.size) + progressSuffix(sent, file.size, startedAt);
       }
     }
+    const ackPromise = waitAck(id, 180000);
     dc.send(JSON.stringify({ t: 'done', id }));
-    $('send-label').textContent = '受信側の保存を確認しています: ' + file.name;
+    $('send-label').textContent = '受信側の保存と中身の照合を確認しています: ' + file.name;
     const ack = await ackPromise;
     const li = document.createElement('li');
     if (ack && ack.ok !== false) {
-      li.textContent = '送信完了（受信側で保存済み）: ' + file.name + ' (' + formatBytes(file.size) + ')';
+      li.textContent = '送信完了（受信側で保存済み' + (ack.hashOk === true ? '・中身そのまま一致確認済み' : '') + '）: ' + file.name + ' (' + formatBytes(file.size) + ')';
     } else if (ack && ack.ok === false) {
       allOk = false;
-      li.textContent = '送信失敗: ' + file.name + ' — 受信側で保存できませんでした（' + (ack.reason || '理由不明') + '）。もう一度送ってください';
-      setStatus('受信側で保存できませんでした: ' + file.name, 'err');
+      li.textContent = '送信失敗: ' + file.name + ' — ' + (ack.reason || '受信側で保存できませんでした') + '。もう一度送ってください';
+      setStatus('受信側で保存・照合できませんでした: ' + file.name, 'err');
     } else {
       allOk = false;
       li.textContent = '保存確認が取れませんでした: ' + file.name + ' — 受信側の画面で保存できたか確認してください';
