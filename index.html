@@ -335,17 +335,18 @@ function mqttParsePackets(bytes) {
 /*PURE-END*/
 
 const CHUNK_SIZE = 16384;
-const ICE_CONFIG = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }], iceCandidatePoolSize: 2 };
+const ICE_CONFIG = { iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }], iceCandidatePoolSize: 2 };
 const BROKERS = [
   'wss://broker.emqx.io:8084/mqtt',
   'wss://broker.hivemq.com:8884/mqtt',
-  'wss://test.mosquitto.org:8081/mqtt'
+  'wss://test.mosquitto.org:8081/'
 ];
 let pc = null, dc = null, sessionId = null, role = null;
 let recvState = null;
 let scanStream = null, scanTimer = null;
 let mqtt = null, roomCode = null, topics = null;
 let remoteReady = false, pendingCandidates = [], roomClosed = false;
+let brokerIndex = -1, offerCode = null, answeredOffer = false, joinTimer = null, offerWaitResolve = null;
 
 function $(id) { return document.getElementById(id); }
 function setStatus(msg, kind) {
@@ -489,7 +490,7 @@ class MqttClient {
       let settled = false;
       const ws = new WebSocket(url, 'mqtt');
       ws.binaryType = 'arraybuffer';
-      const to = setTimeout(() => { if (!settled) { settled = true; try { ws.close(); } catch (e) {} reject(new Error('timeout')); } }, timeoutMs || 6000);
+      const to = setTimeout(() => { if (!settled) { settled = true; try { ws.close(); } catch (e) {} reject(new Error('timeout')); } }, timeoutMs || 5000);
       ws.onopen = () => { ws.send(mqttBuildConnect('shun-' + makeId())); };
       ws.onmessage = ev => {
         const data = new Uint8Array(ev.data);
@@ -538,6 +539,7 @@ class MqttClient {
   }
 }
 function closeRoom() {
+  stopJoinRetry();
   if (roomClosed || !mqtt || !topics) return;
   roomClosed = true;
   try { mqtt.publish(topics.ctrl, JSON.stringify({ t: 'close' })); } catch (e) {}
@@ -567,11 +569,13 @@ async function startReceive() {
   roomCode = makeRoomCode();
   topics = roomTopics(roomCode);
   $('room-display').textContent = roomCode;
-  const url = location.origin + location.pathname + '?room=' + roomCode;
-  showQR('recv-qr', url);
+  $('recv-qr').innerHTML = '<p class="note" style="text-align:center">中継に接続しています…</p>';
   setStatus('中継に接続しています…', '');
   mqtt = new MqttClient();
-  await mqtt.connect(BROKERS);
+  const usedUrl = await mqtt.connect(BROKERS);
+  brokerIndex = BROKERS.indexOf(usedUrl);
+  const url = location.origin + location.pathname + '?room=' + roomCode + '&b=' + brokerIndex;
+  showQR('recv-qr', url);
   pc = newPC();
   sessionId = makeId();
   setupDC(pc.createDataChannel('shun'));
@@ -583,10 +587,12 @@ async function startReceive() {
         const m = JSON.parse(payload);
         if (m.t === 'join') {
           setStatus('送る側が部屋に入りました。接続中…', '');
-          const offer = await pc.createOffer();
-          await pc.setLocalDescription(offer);
-          const code = await encodePayload({ v: 1, kind: 'offer', id: sessionId, sdp: pc.localDescription.sdp });
-          mqtt.publish(topics.offer, code);
+          if (!offerCode) {
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            offerCode = await encodePayload({ v: 1, kind: 'offer', id: sessionId, sdp: pc.localDescription.sdp });
+          }
+          mqtt.publish(topics.offer, offerCode);
         }
       } else if (topic === topics.answer) {
         const p = await decodePayload(payload);
@@ -604,51 +610,83 @@ async function startReceive() {
 }
 
 /* ---- Sender (room guest, answerer) ---- */
-function startSend(prefillRoom) {
+function startSend(prefillRoom, pinnedBroker) {
   role = 'send';
   showPanel('send');
   if (prefillRoom) {
     $('room-input').value = prefillRoom;
-    joinRoom(prefillRoom);
+    joinRoom(prefillRoom, pinnedBroker);
   } else {
     setStatus('部屋コードを入力してください', '');
   }
 }
-async function joinRoom(code) {
+function stopJoinRetry() { if (joinTimer) { clearInterval(joinTimer); joinTimer = null; } }
+async function joinRoom(code, pinnedBroker) {
   const room = normalizeRoomCode(code);
   if (!room) { setStatus('部屋コードは英数字6文字です', 'err'); return; }
   roomCode = room;
   topics = roomTopics(room);
-  setStatus('部屋 ' + room + ' に入っています…', '');
-  mqtt = new MqttClient();
-  await mqtt.connect(BROKERS);
-  pc = newPC();
-  pc.ondatachannel = e => setupDC(e.channel);
-  wireIce();
-  mqtt.subscribe([topics.offer, topics.iceReceiver, topics.ctrl]);
-  mqtt.onMessage(async (topic, payload) => {
+  answeredOffer = false;
+  const candidates = (typeof pinnedBroker === 'number' && pinnedBroker >= 0 && pinnedBroker < BROKERS.length)
+    ? [BROKERS[pinnedBroker]] : BROKERS.slice();
+  let lastErr = null;
+  for (const brokerUrl of candidates) {
     try {
-      if (topic === topics.offer) {
-        const p = await decodePayload(payload);
-        if (p.kind !== 'offer') return;
-        sessionId = p.id;
-        await pc.setRemoteDescription({ type: 'offer', sdp: p.sdp });
-        await flushCandidates();
-        const answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
-        const code2 = await encodePayload({ v: 1, kind: 'answer', id: sessionId, sdp: pc.localDescription.sdp });
-        mqtt.publish(topics.answer, code2);
-        setStatus('接続中…', '');
-      } else if (topic === topics.iceReceiver) {
-        await addRemoteCandidate(JSON.parse(payload));
-      } else if (topic === topics.ctrl) {
-        const m = JSON.parse(payload);
-        if (m.t === 'close' && (!dc || dc.readyState !== 'open')) setStatus('部屋が閉じられました', 'err');
-      }
-    } catch (e) { setStatus('エラー: ' + (e && e.message ? e.message : e), 'err'); }
-  });
-  mqtt.publish(topics.ctrl, JSON.stringify({ t: 'join' }));
-  setStatus('受け取る側の応答を待っています…', '');
+      setStatus('部屋 ' + room + ' に入っています…', '');
+      mqtt = new MqttClient();
+      await mqtt.connect([brokerUrl]);
+      brokerIndex = BROKERS.indexOf(brokerUrl);
+      pc = newPC();
+      pc.ondatachannel = e => setupDC(e.channel);
+      wireIce();
+      mqtt.subscribe([topics.offer, topics.iceReceiver, topics.ctrl]);
+      const offerArrived = new Promise(resolve => { offerWaitResolve = resolve; });
+      mqtt.onMessage(async (topic, payload) => {
+        try {
+          if (topic === topics.offer) {
+            if (answeredOffer) return;
+            const p = await decodePayload(payload);
+            if (p.kind !== 'offer') return;
+            answeredOffer = true;
+            stopJoinRetry();
+            sessionId = p.id;
+            await pc.setRemoteDescription({ type: 'offer', sdp: p.sdp });
+            await flushCandidates();
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            const code2 = await encodePayload({ v: 1, kind: 'answer', id: sessionId, sdp: pc.localDescription.sdp });
+            mqtt.publish(topics.answer, code2);
+            setStatus('接続中…', '');
+            if (offerWaitResolve) offerWaitResolve(true);
+          } else if (topic === topics.iceReceiver) {
+            await addRemoteCandidate(JSON.parse(payload));
+          } else if (topic === topics.ctrl) {
+            const m = JSON.parse(payload);
+            if (m.t === 'close' && (!dc || dc.readyState !== 'open')) setStatus('部屋が閉じられました', 'err');
+          }
+        } catch (e) { setStatus('エラー: ' + (e && e.message ? e.message : e), 'err'); }
+      });
+      const sendJoin = () => { if (mqtt) mqtt.publish(topics.ctrl, JSON.stringify({ t: 'join' })); };
+      sendJoin();
+      stopJoinRetry();
+      joinTimer = setInterval(sendJoin, 2500);
+      setStatus('受け取る側の応答を待っています…', '');
+      const ok = await Promise.race([offerArrived, new Promise(r => setTimeout(() => r(false), 9000))]);
+      stopJoinRetry();
+      if (ok) return;
+      lastErr = new Error('応答がありませんでした');
+      try { mqtt.close(); } catch (e) {}
+      mqtt = null;
+      try { pc.close(); } catch (e) {}
+      pc = null;
+      remoteReady = false; pendingCandidates = [];
+    } catch (e) {
+      lastErr = e;
+      stopJoinRetry();
+      if (mqtt) { try { mqtt.close(); } catch (e2) {} mqtt = null; }
+    }
+  }
+  setStatus('接続できませんでした。受け取る側が先に「受け取る」を押しているか、部屋コードが合っているか確認して、もう一度試してください', 'err');
 }
 
 /* ---- Legacy fallback (QR two-round) ---- */
@@ -782,7 +820,9 @@ function init() {
   if (!window.RTCPeerConnection) { setStatus('このブラウザはWebRTCに対応していません', 'err'); return; }
   const params = new URLSearchParams(location.search);
   const room = normalizeRoomCode(params.get('room') || '');
-  if (room) startSend(room);
+  const bParam = params.get('b');
+  const pinned = (bParam !== null && /^\d+$/.test(bParam)) ? parseInt(bParam, 10) : -1;
+  if (room) startSend(room, pinned);
 }
 if (typeof document !== 'undefined') {
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
