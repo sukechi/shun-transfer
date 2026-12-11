@@ -55,8 +55,8 @@
 <body>
 <div class="wrap">
   <h1>シュン転送</h1>
-  <p class="sub">端末同士で、ケーブルなしでファイルを直接送れます。受け取る側がQRを出し、送る側がQRを読むか部屋コードを入れると接続できます。パソコン同士でも、スマホとパソコンの間でも使えます。</p>
-  <div class="privacy">写真・動画は圧縮せず、そのまま送ります。受け取る側で中身が1バイトも変わっていないか照合し、一致したら「中身そのまま（一致確認済み）」と表示します。ファイル本体は端末同士の直接通信（DTLSで暗号化）で流れます。直接つながらない場合は中継サーバー（TURN）を経由しますが、通信は暗号化されたままで、中継サーバーはファイルの中身を読めません。接続のきっかけに使う中継（MQTT）を通るのは接続情報だけです。</div>
+  <p class="sub">端末同士で、ケーブルなしでファイルを直接送れます。受け取る側のQRを読むか、部屋コードを入れると接続できます。</p>
+  <div class="privacy">写真・動画は圧縮せず、そのまま送ります。受け取る側で中身が変わっていないか照合し、一致したら「中身そのまま（一致確認済み）」と表示します。通信は暗号化され、中継サーバーも中身を読めません。</div>
   <div id="status" class="status">どちらですか？</div>
   <div id="conn-type" class="conn-type" style="display:none"></div>
 
@@ -71,18 +71,18 @@
       <button id="btn-send-mode">送る</button>
       <button id="btn-recv-mode">受け取る</button>
     </div>
-    <p class="note" style="margin-top:14px">受け取る側が先に「受け取る」を押すとQRが出ます。送る側はQRを読むか、部屋コードを入力します。同じWi-Fiでなくても、別々のネットワークからつながります。大きな動画を送る場合は、受け取る側で保存先フォルダを選んでください。パソコンでは、ファイルをこの画面にドラッグ＆ドロップしても送れます。</p>
+    <p class="note" style="margin-top:14px">受け取る側が「受け取る」を押すとQRが出ます。送る側はQRを読むか部屋コードを入力します。別々のネットワークでもつながります。パソコンではドラッグ＆ドロップでも送れます。</p>
   </section>
 
   <section id="panel-send" style="display:none">
     <div class="card" id="send-join">
       <div class="step">STEP 1</div>
       <h2>QRを読む</h2>
-      <p class="note">受け取る側の画面に出ているQRを、このカメラで読んでください。iPhoneの標準カメラでQRを読んでも同じです。カメラが使えない端末では、下の部屋コード入力を使ってください。</p>
+      <p class="note">受け取る側のQRをカメラで読んでください（iPhoneの標準カメラでも可）。読めないときは部屋コード入力へ。</p>
       <div class="row"><button id="send-main-scan-btn" class="scan-main">カメラでQRを読む</button></div>
       <div class="manual-toggle"><button id="btn-manual-toggle" class="linklike">QRが読めないとき</button></div>
       <div id="manual-join" style="display:none">
-        <p class="note">受け取る側の画面に出ている部屋コード（6文字）を入力してください。</p>
+        <p class="note">受け取る側の部屋コード（6文字）を入力してください。</p>
         <input type="text" id="room-input" maxlength="8" placeholder="ABC123" autocomplete="off">
         <div class="row"><button id="join-btn">この部屋に入る</button></div>
       </div>
@@ -97,7 +97,7 @@
       <div class="step">STEP 2</div>
       <h2>ファイルを送る</h2>
       <input type="file" id="file-input" multiple disabled>
-      <p class="note drop-hint">パソコンでは、ファイルをこの画面にドラッグ＆ドロップしても送れます（複数まとめて可）。</p>
+      <p class="note drop-hint">ファイルをドラッグ＆ドロップしても送れます（複数可）。</p>
       <div class="row"><button id="send-btn" disabled>シュンと送る</button></div>
       <div id="send-progress-wrap" style="display:none">
         <div class="bar-wrap"><div class="bar" id="send-bar"></div></div>
@@ -130,13 +130,13 @@
       <div class="qr" id="recv-qr"></div>
       <p class="room-label">部屋コード（QRが読めないとき用）</p>
       <div class="room-code" id="room-display">------</div>
-      <p class="note" style="text-align:center">送る側はQRを読むか、部屋コードを入力します。同じWi-Fiでなくてもつながります。接続できると部屋はロックされ、他の人は入れなくなります（部屋は5分で期限切れになります）。</p>
+      <p class="note" style="text-align:center">送る側はQRを読むか部屋コードを入力します。接続すると部屋はロックされ、他の人は入れません（5分で期限切れ）。</p>
       <div class="row"><button id="btn-new-room" style="display:none">新しい部屋を作る</button></div>
     </div>
     <div class="card">
       <div class="step">STEP 2</div>
       <h2>ファイルを受け取る</h2>
-      <p class="note" id="recv-wait">送る側が部屋に入ると自動で接続します。保存先フォルダを選ぶと大きな動画も送れます。選ばない場合は、届いたファイルが自動でダウンロードされます。</p>
+      <p class="note" id="recv-wait">送る側が入ると自動で接続します。保存先フォルダを選ぶと大きな動画も送れます。選ばなければ自動ダウンロードです。</p>
       <div class="row"><button id="btn-choose-folder" class="ghost">保存先フォルダを選ぶ</button></div>
       <div class="row"><button id="btn-reuse-folder" class="ghost" style="display:none">前回のフォルダを使う（許可を出す）</button></div>
       <p class="note" id="save-folder-label"></p>
@@ -165,7 +165,7 @@
     <div class="row home-link"><button id="btn-home2" class="ghost">最初に戻る</button></div>
   </section>
 
-  <p class="note">うまくいかないとき: 別々のネットワークでもつながる仕組みですが、会社のネットワークなど制限の強い環境では失敗する場合があります。その場合はスマホのテザリングや自宅Wi-Fiで試してください。大きな動画は、受け取る側で保存先フォルダを選ぶとメモリを圧迫せずに受け取れます（WindowsのChrome / Edge）。フォルダを選ばない場合は、受け取る側のブラウザのダウンロード許可が必要な場合があります。</p>
+  <p class="note">うまくいかないとき: 制限の強いネットワークでは失敗する場合があります。テザリングや自宅Wi-Fiで試してください。大きな動画は保存先フォルダを選ぶと確実です（WindowsのChrome / Edge）。</p>
   <p class="note" id="app-version"></p>
 </div>
 <div id="drop-overlay"><div id="drop-overlay-box"><p id="drop-overlay-text">落とすと送信します</p><p id="drop-overlay-sub">ファイルは圧縮せず、そのまま送ります</p></div></div>
@@ -289,7 +289,7 @@ function progressSuffix(doneBytes, totalBytes, startedAt) {
   return sp ? '（' + sp + (eta ? '・' + eta : '') + '）' : '';
 }
 /* --- Save-to-folder (File System Access API) helpers --- */
-const APP_VERSION = '2026-12-12 接続ロック版';
+const APP_VERSION = '2026-12-12 説明文短縮版';
 const MEMORY_MODE_WARN_BYTES = 200 * 1024 * 1024;
 function isIOSDevice() {
   return typeof navigator !== 'undefined' && /iPhone|iPad|iPod/.test(navigator.userAgent || '');
@@ -335,21 +335,21 @@ function fsAccessSupported() {
 }
 function fsAccessBlockReason() {
   if (typeof window !== 'undefined' && window.isSecureContext === false) {
-    return '安全な接続（https）で開いていないため、フォルダへの直接保存を使えません。https://sukechi.github.io/shun-transfer/ を開いてください。';
+    return 'httpsで開いていないため、フォルダ保存を使えません。https://sukechi.github.io/shun-transfer/ を開いてください。';
   }
   if (isIOSDevice()) {
-    return 'iPhoneで受け取る場合は、届いたファイルは「ファイル」アプリに保存されます（写真アプリには直接入りません）。大きなファイルは端末内の保存領域へ書き込みながら受け取るため、メモリ上限なく受け取れます（空き容量の範囲内）。転送中はこの画面を開いたままにしてください。';
+    return 'iPhoneでは「ファイル」アプリに保存されます（写真アプリには入りません）。大きなファイルも空き容量の範囲で受け取れます。転送中は画面を開いたままにしてください。';
   }
-  return 'このブラウザはフォルダへの直接保存に対応していません（Firefox / Safari など）。自動ダウンロードで保存します。大きな動画をフォルダへ直接保存するには、WindowsのChrome / Edgeで開いてください。';
+  return 'このブラウザはフォルダ保存に対応していません。自動ダウンロードで保存します。フォルダ保存はWindowsのChrome / Edgeで。';
 }
 function explainFolderError(e) {
   const name = e && e.name ? e.name : '';
   const msg = e && e.message ? e.message : String(e || '');
-  if (name === 'AbortError') return 'フォルダ選択がキャンセルされました（許可の確認で許可しなかった場合も含みます）。自動ダウンロードで保存します。フォルダ保存にしたい場合は「保存先フォルダを選ぶ」ボタンを押してください。';
-  if (name === 'SecurityError') return 'ブラウザがフォルダ選択を止めました（' + msg + '）。ボタンを押した直後でない、または選べない場所の可能性があります。「保存先フォルダを選ぶ」ボタンを押して、ドキュメント内に作った専用フォルダ（例: シュン転送）を選んでください。それまでは自動ダウンロードで保存します。';
-  if (name === 'NotAllowedError') return 'フォルダへの許可が出ませんでした（' + msg + '）。ドライブ直下やWindowsのシステムフォルダは選べない場合があります。ドキュメントやデスクトップに「シュン転送」フォルダを作って、それを選んでください。それまでは自動ダウンロードで保存します。';
-  if (name === 'NotFoundError') return 'フォルダが見つかりませんでした（移動・削除された可能性があります）。「保存先フォルダを選ぶ」から選び直してください。それまでは自動ダウンロードで保存します。';
-  return 'フォルダを選べませんでした（' + msg + '）。自動ダウンロードで保存します。WindowsのChrome / Edgeで開き、「保存先フォルダを選ぶ」ボタンからもう一度試してください。';
+  if (name === 'AbortError') return 'フォルダ選択がキャンセルされました。自動ダウンロードで保存します。フォルダ保存は「保存先フォルダを選ぶ」から。';
+  if (name === 'SecurityError') return 'ブラウザがフォルダ選択を止めました（' + msg + '）。「保存先フォルダを選ぶ」を押して、ドキュメント内の専用フォルダ（例: シュン転送）を選んでください。それまでは自動ダウンロードです。';
+  if (name === 'NotAllowedError') return 'フォルダへの許可が出ませんでした（' + msg + '）。ドライブ直下などは選べない場合があります。「シュン転送」フォルダを作って選んでください。それまでは自動ダウンロードです。';
+  if (name === 'NotFoundError') return 'フォルダが見つかりませんでした。「保存先フォルダを選ぶ」から選び直してください。それまでは自動ダウンロードです。';
+  return 'フォルダを選べませんでした（' + msg + '）。自動ダウンロードで保存します。WindowsのChrome / Edgeで再度試してください。';
 }
 /* --- IndexedDB: remember the chosen folder handle across visits --- */
 function idbAvailable() { return typeof indexedDB !== 'undefined' && !!indexedDB; }
@@ -464,11 +464,11 @@ function updateSaveFolderUI() {
   if (forgetBtn) forgetBtn.style.display = storedDirHandle ? '' : 'none';
   let text;
   if (saveDirHandle) {
-    text = '保存先: フォルダ「' + (saveDirHandle.name || '') + '」に直接書き込みます。大きな動画もメモリを圧迫せずに受け取れます。次回からは自動でこのフォルダを使います。';
+    text = '保存先: フォルダ「' + (saveDirHandle.name || '') + '」に直接書き込みます。次回からは自動でこのフォルダを使います。';
   } else if (storedDirHandle) {
-    text = '前回の保存先フォルダ「' + (storedDirHandle.name || '') + '」が残っています。「前回のフォルダを使う」ボタンを押して許可を出すと、フォルダへ直接保存できます。許可が出るまでは自動ダウンロードで保存します。';
+    text = '前回の保存先フォルダ「' + (storedDirHandle.name || '') + '」があります。「前回のフォルダを使う」で許可を出すとフォルダ保存になります。それまでは自動ダウンロードです。';
   } else {
-    text = '保存先フォルダは未選択です（自動ダウンロードで保存します）。保存先フォルダを選ぶと大きな動画も送れます。選んだフォルダは次回から自動で使われます。';
+    text = '保存先フォルダは未選択です（自動ダウンロード）。選ぶと大きな動画も送れます。次回からは自動で使われます。';
   }
   if (folderNotice) text += ' 【お知らせ】' + folderNotice;
   label.textContent = text;
@@ -489,7 +489,7 @@ async function applyFolderPicker(pickerPromise) {
     folderNotice = '';
     try { await idbPutSaveDir(handle); } catch (e) { /* remembering is best-effort; this session still works */ }
     updateSaveFolderUI();
-    setStatus('保存先フォルダ「' + (handle.name || '') + '」を選びました。次回からは自動でこのフォルダを使います', 'ok');
+    setStatus('保存先フォルダ「' + (handle.name || '') + '」を選びました。次回からは自動で使います', 'ok');
     return true;
   } catch (e) {
     folderNotice = explainFolderError(e);
@@ -540,7 +540,7 @@ function reuseStoredFolder() {
         setStatus('前回の保存先フォルダ「' + (dir.name || '') + '」を使います', 'ok');
         return true;
       }
-      folderNotice = 'フォルダ「' + (dir.name || '') + '」への許可が出ませんでした。自動ダウンロードで保存します。別のフォルダを選ぶ場合は「保存先フォルダを選ぶ」を押してください。';
+      folderNotice = 'フォルダ「' + (dir.name || '') + '」への許可が出ませんでした。自動ダウンロードで保存します。別のフォルダは「保存先フォルダを選ぶ」から。';
       updateSaveFolderUI();
       setStatus(folderNotice, 'err');
       return false;
@@ -558,7 +558,7 @@ async function forgetStoredFolder() {
   folderNotice = '';
   try { await idbDeleteSaveDir(); } catch (e) {}
   updateSaveFolderUI();
-  setStatus('保存先フォルダの記憶を消しました。自動ダウンロードで保存します', '');
+  setStatus('保存先フォルダの記憶を消しました（自動ダウンロードになります）', '');
 }
 async function restoreStoredFolder() {
   if (!fsAccessSupported()) { updateSaveFolderUI(); return; }
@@ -570,7 +570,7 @@ async function restoreStoredFolder() {
   if (perm === 'granted') {
     saveDirHandle = handle;
   } else if (perm === 'denied') {
-    folderNotice = '前回のフォルダ「' + (handle.name || '') + '」への許可が切れています。下のボタンから許可を出し直すか、別のフォルダを選んでください。許可が出るまでは自動ダウンロードで保存します。';
+    folderNotice = '前回のフォルダ「' + (handle.name || '') + '」への許可が切れています。下のボタンで許可を出し直すか、別のフォルダを選んでください。それまでは自動ダウンロードです。';
   }
   updateSaveFolderUI();
 }
@@ -585,7 +585,7 @@ async function openDiskWriter(state) {
       // surface the one-click re-grant button for the next file.
       storedDirHandle = dir;
       saveDirHandle = null;
-      folderNotice = 'フォルダ「' + (dir.name || '') + '」の許可が切れているため、このファイルは自動ダウンロードで保存します。受信画面の「前回のフォルダを使う」ボタンを押すと、次のファイルからフォルダ保存に戻ります。';
+      folderNotice = 'フォルダ「' + (dir.name || '') + '」の許可が切れているため、このファイルは自動ダウンロードで保存します。「前回のフォルダを使う」を押すと次からフォルダ保存に戻ります。';
       updateSaveFolderUI();
       throw new Error('フォルダへの書き込み許可がありません');
     }
@@ -789,7 +789,7 @@ async function recoverFromOpfsError(state, err, failedChunk) {
   } else {
     state.mode = 'failed';
     state.chunks = [];
-    state.failureReason = '端末内への書き込みに失敗しました（' + (err && err.message ? err.message : err) + '）。端末の空き容量を確認して、もう一度送ってもらってください';
+    state.failureReason = '端末内への書き込みに失敗しました（' + (err && err.message ? err.message : err) + '）。空き容量を確認して、もう一度送ってもらってください';
     $('recv-label').textContent = '受信失敗: ' + state.meta.name;
     setStatus('受信を中断しました: ' + state.failureReason, 'err');
   }
@@ -811,8 +811,8 @@ async function saveOpfsReceive(state, note) {
   auto.href = url; auto.download = safeName;
   document.body.appendChild(auto); auto.click(); auto.remove();
   $('recv-label').textContent = '受信完了: ' + meta.name + (note || '') + (isIOSDevice()
-    ? '（「ファイル」アプリに保存されます。保存が始まらない場合は、上の一覧のリンクを押してください）'
-    : '（ダウンロードが始まらない場合は、上の一覧のリンクを押してください）');
+    ? '（「ファイル」アプリに保存されます。始まらない場合は上の一覧のリンクを押してください）'
+    : '（始まらない場合は上の一覧のリンクを押してください）');
 }
 function makeId() {
   const a = new Uint8Array(4);
@@ -1141,7 +1141,7 @@ function newPC() {
     const s = p.connectionState;
     if (s === 'connected') { setStatus('接続できました', 'ok'); showConnType(); }
     else if (s === 'connecting' || s === 'new') setStatus('接続中…', '');
-    else if (s === 'failed') setStatus('接続に失敗しました。最初からやり直してください。ネットワークを変えるとつながる場合があります', 'err');
+    else if (s === 'failed') setStatus('接続に失敗しました。最初からやり直してください（ネットワークを変えるとつながる場合があります）', 'err');
     else if (s === 'disconnected') setStatus('接続が切れました', 'err');
   };
   return p;
@@ -1161,7 +1161,7 @@ async function showConnType() {
         const el = $('conn-type');
         el.style.display = 'block';
         el.textContent = relay
-          ? '接続方式: 中継経由（別ネットワーク対応）。通信は暗号化されたままで、中継サーバーは中身を読めません。大きなファイルは時間がかかる場合があります。同じWi-Fiだと速くて確実です'
+          ? '接続方式: 中継経由。通信は暗号化され、中継サーバーは中身を読めません。大きなファイルは時間がかかる場合があります'
           : '接続方式: 直接接続';
         connTypeShown = true;
         return;
@@ -1180,7 +1180,7 @@ function setupDC(channel) {
     setStatus('接続できました。シュンと送れます', 'ok');
     showConnType();
     if (role === 'send') { $('send-step3').style.display = 'block'; $('file-input').disabled = false; $('send-btn').disabled = false; updateStagedUI(); guard(drainSendQueue)(); }
-    if (role === 'recv') { $('recv-wait').textContent = '接続できました（部屋はロック済みです。他の人は入れません）。ファイルが届くのを待っています…'; }
+    if (role === 'recv') { $('recv-wait').textContent = '接続できました（部屋はロック済み）。ファイルが届くのを待っています…'; }
   };
   dc.onclose = () => {
     setStatus('接続が終了しました', '');
@@ -1190,11 +1190,11 @@ function setupDC(channel) {
       pairingLocked = true;
       stopRoomExpiry();
       if (role === 'recv') {
-        $('recv-wait').textContent = '接続が切れました。この部屋コードはもう使えません。下の「新しい部屋を作る」を押して、新しいQRと部屋コードを送る側に伝えてください。';
+        $('recv-wait').textContent = '接続が切れました。この部屋コードはもう使えません。「新しい部屋を作る」を押して、新しいQRと部屋コードを送る側に伝えてください。';
         const nb = $('btn-new-room'); if (nb) nb.style.display = 'block';
         setStatus('接続が切れました。新しい部屋を作ってください', 'err');
       } else if (role === 'send') {
-        setStatus('接続が切れました。この部屋コードはもう使えません。受け取る側に新しい部屋を作ってもらって、新しいコードで入ってください（送信待ちのファイルはそのまま残ります）', 'err');
+        setStatus('接続が切れました。この部屋コードはもう使えません。受け取る側に新しい部屋を作ってもらい、新しいコードで入ってください（送信待ちは残ります）', 'err');
       }
     }
     updateStagedUI();
@@ -1252,14 +1252,14 @@ async function handleDCMessage(data) {
       if (recvState.mode === 'memory') {
         const opfsRes = await openOpfsWriter(recvState);
         if (opfsRes && opfsRes.storageShort && meta.size > MEMORY_RECEIVE_MAX_BYTES) {
-          await abortReceive(recvState, '端末の空き容量が足りないため受け取れません（ファイル ' + formatBytes(meta.size) + '、空き約 ' + formatBytes(opfsRes.free) + '）。不要なファイルを消して空きを作るか、Windowsで受け取ってください');
+          await abortReceive(recvState, '空き容量が足りないため受け取れません（ファイル ' + formatBytes(meta.size) + '、空き約 ' + formatBytes(opfsRes.free) + '）。空きを作るか、Windowsで受け取ってください');
         }
       }
       if (recvState.mode === 'memory' && meta.size > MEMORY_RECEIVE_MAX_BYTES) {
-        await abortReceive(recvState, 'ファイルが大きすぎてこの端末のメモリでは受け取れません（' + formatBytes(meta.size) + '、上限 ' + formatBytes(MEMORY_RECEIVE_MAX_BYTES) + '）。WindowsのChrome / Edgeで保存先フォルダを選んで受け取ってください');
+        await abortReceive(recvState, 'ファイルが大きすぎて受け取れません（' + formatBytes(meta.size) + '、上限 ' + formatBytes(MEMORY_RECEIVE_MAX_BYTES) + '）。Windowsで保存先フォルダを選んで受け取ってください');
       }
       if (recvState.mode === 'memory' && meta.size > MEMORY_MODE_WARN_BYTES) {
-        $('recv-label').textContent += '（大きいファイルのため、この端末ではメモリの都合で途中で止まる可能性があります。止まった場合はWindowsで受け取ってください）';
+        $('recv-label').textContent += '（大きいファイルのため、途中で止まる可能性があります。止まった場合はWindowsで受け取ってください）';
       }
     } else if (msg.t === 'ack') {
       resolveAck(msg);
@@ -1337,7 +1337,7 @@ async function recoverFromDiskError(state, err, failedChunk) {
   if (recovered && state.received > MEMORY_RECEIVE_MAX_BYTES) {
     state.mode = 'failed';
     state.chunks = [];
-    state.failureReason = 'フォルダへの書き込みに失敗し、受け取り済みデータが大きすぎてメモリ方式にも切り替えられませんでした（上限 ' + formatBytes(MEMORY_RECEIVE_MAX_BYTES) + '）';
+    state.failureReason = 'フォルダへの書き込みに失敗し、メモリ方式にも切り替えられませんでした（上限 ' + formatBytes(MEMORY_RECEIVE_MAX_BYTES) + '）';
     $('recv-label').textContent = '受信失敗: ' + state.meta.name;
     setStatus('受信を中断しました: ' + state.failureReason, 'err');
   } else if (recovered) {
@@ -1346,7 +1346,7 @@ async function recoverFromDiskError(state, err, failedChunk) {
     setStatus('書き込みエラーのためメモリ方式に切り替えました（' + (err && err.message ? err.message : err) + '）', 'err');
   } else {
     state.mode = 'failed';
-    state.failureReason = 'フォルダへの書き込みに失敗し、受け取り済みデータも復旧できませんでした（' + (err && err.message ? err.message : err) + '）';
+    state.failureReason = 'フォルダへの書き込みに失敗し、データも復旧できませんでした（' + (err && err.message ? err.message : err) + '）';
     $('recv-label').textContent = '受信失敗: ' + state.meta.name;
   }
 }
@@ -1365,8 +1365,8 @@ function saveMemoryReceive(state, note) {
   auto.href = url; auto.download = safeName;
   document.body.appendChild(auto); auto.click(); auto.remove();
   $('recv-label').textContent = '受信完了: ' + meta.name + (note || '') + (isIOSDevice()
-    ? '（「ファイル」アプリに保存されます。保存が始まらない場合は、上の一覧のリンクを押してください）'
-    : '（ダウンロードが始まらない場合は、上の一覧のリンクを押してください）');
+    ? '（「ファイル」アプリに保存されます。始まらない場合は上の一覧のリンクを押してください）'
+    : '（始まらない場合は上の一覧のリンクを押してください）');
 }
 async function finalizeReceive(state) {
   const meta = state.meta;
@@ -1384,7 +1384,7 @@ async function finalizeReceive(state) {
   const hashNote = hashOk === true ? '（中身そのまま・一致確認済み）' : (hashOk === null && expectedHash ? '（照合できませんでした）' : '');
   const problems = [];
   if (!sizeOk) problems.push('サイズが一致しませんでした（受信 ' + formatBytes(state.received) + ' / 予定 ' + formatBytes(meta.size) + '）');
-  if (hashOk === false) problems.push('中身が一致しませんでした（転送中に壊れた可能性があります）');
+  if (hashOk === false) problems.push('中身が一致しませんでした（転送中に壊れた可能性）');
   let ackOk = problems.length === 0;
   let ackReason = problems.join('。');
   if (state.mode === 'disk') {
@@ -1393,13 +1393,13 @@ async function finalizeReceive(state) {
       state.writable = null;
       const li = document.createElement('li');
       if (hashOk === false) {
-        li.textContent = '保存しましたが中身が一致しませんでした: ' + state.savedName + ' — 転送中に壊れた可能性があります。保存したファイルは使わず、送る側にもう一度送ってもらってください';
+        li.textContent = '保存しましたが中身が一致しませんでした: ' + state.savedName + ' — 転送中に壊れた可能性があります。ファイルは使わず、もう一度送ってもらってください';
         $('recv-label').textContent = '受信失敗（中身不一致）: ' + state.savedName;
-        setStatus('中身が一致しませんでした。送る側にもう一度送ってもらってください', 'err');
+        setStatus('中身が一致しませんでした。もう一度送ってもらってください', 'err');
       } else {
         li.textContent = '保存しました: ' + state.savedName + ' (' + formatBytes(meta.size) + ') → フォルダ「' + state.dirName + '」' + sizeNote + hashNote;
         $('recv-label').textContent = '受信完了: ' + state.savedName + sizeNote + hashNote;
-        if (!sizeOk) setStatus('受信したサイズが一致しませんでした。送る側にもう一度送ってもらってください', 'err');
+        if (!sizeOk) setStatus('受信したサイズが一致しませんでした。もう一度送ってもらってください', 'err');
       }
       $('recv-list').appendChild(li);
     } catch (e) {
@@ -1416,10 +1416,10 @@ async function finalizeReceive(state) {
         saveMemoryReceive(state, sizeNote + hashNote);
       } else if (recovered && hashOk === false) {
         const li = document.createElement('li');
-        li.textContent = '受信失敗: ' + meta.name + ' — 中身が一致しませんでした（転送中に壊れた可能性があります）。送る側にもう一度送ってもらってください';
+        li.textContent = '受信失敗: ' + meta.name + ' — 中身が一致しませんでした（転送中に壊れた可能性）。もう一度送ってもらってください';
         $('recv-list').appendChild(li);
         $('recv-label').textContent = '受信失敗（中身不一致）: ' + meta.name;
-        setStatus('中身が一致しませんでした。送る側にもう一度送ってもらってください', 'err');
+        setStatus('中身が一致しませんでした。もう一度送ってもらってください', 'err');
       } else {
         ackOk = false;
         ackReason = 'フォルダへの保存を完了できませんでした';
@@ -1438,10 +1438,10 @@ async function finalizeReceive(state) {
         ackOk = false;
         ackReason = problems.join('。');
         const li = document.createElement('li');
-        li.textContent = '受信失敗: ' + meta.name + ' — ' + (hashOk === false ? '中身が一致しませんでした（転送中に壊れた可能性があります）' : 'サイズが一致しませんでした') + '。送る側にもう一度送ってもらってください';
+        li.textContent = '受信失敗: ' + meta.name + ' — ' + (hashOk === false ? '中身が一致しませんでした（転送中に壊れた可能性）' : 'サイズが一致しませんでした') + '。送る側にもう一度送ってもらってください';
         $('recv-list').appendChild(li);
         $('recv-label').textContent = '受信失敗（' + (hashOk === false ? '中身不一致' : 'サイズ不一致') + '）: ' + meta.name;
-        setStatus('受信に失敗しました。送る側にもう一度送ってもらってください', 'err');
+        setStatus('受信に失敗しました。もう一度送ってもらってください', 'err');
       } else {
         await saveOpfsReceive(state, sizeNote + hashNote);
       }
@@ -1476,13 +1476,13 @@ async function finalizeReceive(state) {
     setStatus('受信に失敗しました: ' + meta.name, 'err');
   } else if (hashOk === false) {
     const li = document.createElement('li');
-    li.textContent = '受信失敗: ' + meta.name + ' — 中身が一致しませんでした（転送中に壊れた可能性があります）。送る側にもう一度送ってもらってください';
+    li.textContent = '受信失敗: ' + meta.name + ' — 中身が一致しませんでした（転送中に壊れた可能性）。もう一度送ってもらってください';
     $('recv-list').appendChild(li);
     $('recv-label').textContent = '受信失敗（中身不一致）: ' + meta.name;
-    setStatus('中身が一致しませんでした。送る側にもう一度送ってもらってください', 'err');
+    setStatus('中身が一致しませんでした。もう一度送ってもらってください', 'err');
   } else {
     saveMemoryReceive(state, sizeNote + hashNote);
-    if (!sizeOk) setStatus('受信したサイズが一致しませんでした。送る側にもう一度送ってもらってください', 'err');
+    if (!sizeOk) setStatus('受信したサイズが一致しませんでした。もう一度送ってもらってください', 'err');
   }
   updateBar('recv-bar', 100);
   releaseWakeLock();
@@ -1631,7 +1631,7 @@ async function sendFiles(files) {
     const startedAt = Date.now();
     let lastLabelAt = 0;
     updateBar('send-bar', 0);
-    $('send-label').textContent = '送信中: ' + file.name + (sha256 ? '（照合コード ' + sha256.slice(0, 8) + '…）' : '') + '（転送中は画面を閉じたり他のアプリに切り替えたりしないでください）';
+    $('send-label').textContent = '送信中: ' + file.name + (sha256 ? '（照合コード ' + sha256.slice(0, 8) + '…）' : '') + '（転送中は画面を閉じないでください）';
     if (file.size === 0) dc.send(new Uint8Array(0));
     for (let off = 0; off < file.size; off += CHUNK_SIZE) {
       await waitDrain();
@@ -1663,7 +1663,7 @@ async function sendFiles(files) {
     }
     $('send-list').appendChild(li);
   }
-  $('send-label').textContent = allOk ? 'すべて送信しました（受信側で保存済み）' : '送信が終わりましたが、保存できていないファイルがあります。一覧を確認してください';
+  $('send-label').textContent = allOk ? 'すべて送信しました（受信側で保存済み）' : '保存できていないファイルがあります。一覧を確認してください';
   releaseWakeLock();
   $('send-btn').disabled = false;
 }
@@ -1771,7 +1771,7 @@ function expireRoom() {
   pairingLocked = true;
   closeRoom();
   $('recv-qr').innerHTML = '<p class="warn" style="text-align:center">部屋の有効期限（5分）が切れました</p>';
-  $('recv-wait').textContent = 'この部屋コードはもう使えません。下の「新しい部屋を作る」を押して、新しいQRと部屋コードを送る側に伝えてください。';
+  $('recv-wait').textContent = 'この部屋コードはもう使えません。「新しい部屋を作る」を押して、新しいQRと部屋コードを送る側に伝えてください。';
   const nb = $('btn-new-room'); if (nb) nb.style.display = 'block';
   setStatus('部屋の有効期限が切れました。新しい部屋を作ってください', 'err');
 }
@@ -1798,16 +1798,16 @@ async function startReceive(folderPickPromise) {
   role = 'recv';
   showPanel('recv');
   updateSaveFolderUI();
-  $('recv-wait').textContent = '送る側が部屋に入ると自動で接続します。保存先フォルダを選ぶと大きな動画も送れます。選ばない場合は、届いたファイルが自動でダウンロードされます。';
+  $('recv-wait').textContent = '送る側が入ると自動で接続します。保存先フォルダを選ぶと大きな動画も送れます。選ばなければ自動ダウンロードです。';
   if (folderPickPromise) {
     // The picker was already opened synchronously in the click handler
     // (transient activation); here we only await its result.
-    setStatus('保存先フォルダを選んでください（キャンセルすると自動ダウンロードになります）', '');
+    setStatus('保存先フォルダを選んでください（キャンセルすると自動ダウンロード）', '');
     await applyFolderPicker(folderPickPromise);
   } else if (!fsAccessSupported()) {
     setStatus(fsAccessBlockReason(), '');
   } else if (!saveDirHandle && storedDirHandle) {
-    setStatus('前回のフォルダを使う場合は「前回のフォルダを使う」ボタンを押してください。押さない場合は自動ダウンロードで保存します', '');
+    setStatus('前回のフォルダを使う場合は「前回のフォルダを使う」を押してください。押さなければ自動ダウンロードです', '');
   }
   roomCode = makeRoomCode();
   topics = roomTopics(roomCode);
@@ -1953,9 +1953,9 @@ async function joinRoom(code, pinnedBroker) {
     }
   }
   if (roomCloseSeen) {
-    setStatus('この部屋は閉じています（期限切れ、または既に接続済みの部屋です）。受け取る側に新しい部屋を作ってもらって、新しい部屋コードで入ってください', 'err');
+    setStatus('この部屋は閉じています。受け取る側に新しい部屋を作ってもらい、新しい部屋コードで入ってください', 'err');
   } else {
-    setStatus('相手が見つかりません。部屋コードが合っているか、受け取る側が先に「受け取る」を押しているか確認して、もう一度試してください', 'err');
+    setStatus('相手が見つかりません。部屋コードと、受け取る側が「受け取る」を押しているか確認して、もう一度試してください', 'err');
   }
 }
 
