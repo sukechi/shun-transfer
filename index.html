@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="shun-version" content="2026-12-12-folderfix1">
 <title>シュン転送 — iPhoneとWindowsでAirDrop風にファイルを送る</title>
 <style>
   * { box-sizing: border-box; }
@@ -124,7 +125,9 @@
       <h2>ファイルを受け取る</h2>
       <p class="note" id="recv-wait">送る側が部屋に入ると自動で接続します。保存先フォルダを選ぶと大きな動画も送れます。選ばない場合は、届いたファイルが自動でダウンロードされます。</p>
       <div class="row"><button id="btn-choose-folder" class="ghost">保存先フォルダを選ぶ</button></div>
+      <div class="row"><button id="btn-reuse-folder" class="ghost" style="display:none">前回のフォルダを使う（許可を出す）</button></div>
       <p class="note" id="save-folder-label"></p>
+      <div class="manual-toggle"><button id="btn-forget-folder" class="linklike" style="display:none">保存先フォルダの記憶を消す</button></div>
       <div id="recv-progress-wrap" style="display:none">
         <div class="bar-wrap"><div class="bar" id="recv-bar"></div></div>
         <p class="note" id="recv-label"></p>
@@ -150,6 +153,7 @@
   </section>
 
   <p class="note">うまくいかないとき: 別々のネットワークでもつながる仕組みですが、会社のネットワークなど制限の強い環境では失敗する場合があります。その場合はスマホのテザリングや自宅Wi-Fiで試してください。大きな動画は、受け取る側で保存先フォルダを選ぶとメモリを圧迫せずに受け取れます（WindowsのChrome / Edge）。フォルダを選ばない場合は、受け取る側のブラウザのダウンロード許可が必要な場合があります。</p>
+  <p class="note" id="app-version"></p>
 </div>
 <script>
 
@@ -248,8 +252,73 @@ function progressSuffix(doneBytes, totalBytes, startedAt) {
   return sp ? '（' + sp + (eta ? '・' + eta : '') + '）' : '';
 }
 /* --- Save-to-folder (File System Access API) helpers --- */
+const APP_VERSION = '2026-12-12 フォルダ保存修正版';
 function fsAccessSupported() {
-  return typeof window !== 'undefined' && typeof window.showDirectoryPicker === 'function';
+  return typeof window !== 'undefined' && window.isSecureContext !== false && typeof window.showDirectoryPicker === 'function';
+}
+function fsAccessBlockReason() {
+  if (typeof window !== 'undefined' && window.isSecureContext === false) {
+    return '安全な接続（https）で開いていないため、フォルダへの直接保存を使えません。https://sukechi.github.io/shun-transfer/ を開いてください。';
+  }
+  return 'このブラウザはフォルダへの直接保存に対応していません（Firefox / Safari など）。自動ダウンロードで保存します。大きな動画をフォルダへ直接保存するには、WindowsのChrome / Edgeで開いてください。';
+}
+function explainFolderError(e) {
+  const name = e && e.name ? e.name : '';
+  const msg = e && e.message ? e.message : String(e || '');
+  if (name === 'AbortError') return 'フォルダ選択がキャンセルされました（許可の確認で許可しなかった場合も含みます）。自動ダウンロードで保存します。フォルダ保存にしたい場合は「保存先フォルダを選ぶ」ボタンを押してください。';
+  if (name === 'SecurityError') return 'ブラウザがフォルダ選択を止めました（' + msg + '）。ボタンを押した直後でない、または選べない場所の可能性があります。「保存先フォルダを選ぶ」ボタンを押して、ドキュメント内に作った専用フォルダ（例: シュン転送）を選んでください。それまでは自動ダウンロードで保存します。';
+  if (name === 'NotAllowedError') return 'フォルダへの許可が出ませんでした（' + msg + '）。ドライブ直下やWindowsのシステムフォルダは選べない場合があります。ドキュメントやデスクトップに「シュン転送」フォルダを作って、それを選んでください。それまでは自動ダウンロードで保存します。';
+  if (name === 'NotFoundError') return 'フォルダが見つかりませんでした（移動・削除された可能性があります）。「保存先フォルダを選ぶ」から選び直してください。それまでは自動ダウンロードで保存します。';
+  return 'フォルダを選べませんでした（' + msg + '）。自動ダウンロードで保存します。WindowsのChrome / Edgeで開き、「保存先フォルダを選ぶ」ボタンからもう一度試してください。';
+}
+/* --- IndexedDB: remember the chosen folder handle across visits --- */
+function idbAvailable() { return typeof indexedDB !== 'undefined' && !!indexedDB; }
+function idbOpen() {
+  return new Promise((resolve, reject) => {
+    try {
+      const req = indexedDB.open('shun-transfer', 1);
+      req.onupgradeneeded = () => { try { req.result.createObjectStore('handles'); } catch (e) {} };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error('IndexedDBを開けませんでした'));
+    } catch (e) { reject(e); }
+  });
+}
+async function idbGetSaveDir() {
+  if (!idbAvailable()) return null;
+  const db = await idbOpen();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('handles', 'readonly');
+    const rq = tx.objectStore('handles').get('saveDir');
+    rq.onsuccess = () => resolve(rq.result || null);
+    rq.onerror = () => reject(rq.error);
+    tx.oncomplete = () => { try { db.close(); } catch (e) {} };
+  });
+}
+async function idbPutSaveDir(handle) {
+  if (!idbAvailable()) return;
+  const db = await idbOpen();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('handles', 'readwrite');
+    tx.objectStore('handles').put(handle, 'saveDir');
+    tx.oncomplete = () => { try { db.close(); } catch (e) {} resolve(); };
+    tx.onerror = () => reject(tx.error);
+  });
+}
+async function idbDeleteSaveDir() {
+  if (!idbAvailable()) return;
+  const db = await idbOpen();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('handles', 'readwrite');
+    tx.objectStore('handles').delete('saveDir');
+    tx.oncomplete = () => { try { db.close(); } catch (e) {} resolve(); };
+    tx.onerror = () => reject(tx.error);
+  });
+}
+async function dirPermission(dir) {
+  if (dir && typeof dir.queryPermission === 'function') {
+    try { return await dir.queryPermission({ mode: 'readwrite' }); } catch (e) { return 'denied'; }
+  }
+  return 'granted';
 }
 function sanitizeFileName(name) {
   let n = String(name == null ? '' : name).replace(/[\/\\:*?"<>|\u0000-\u001f]/g, '_').trim();
@@ -295,40 +364,150 @@ async function uniqueFileHandle(dir, name) {
 function updateSaveFolderUI() {
   const label = $('save-folder-label');
   const btn = $('btn-choose-folder');
+  const reuseBtn = $('btn-reuse-folder');
+  const forgetBtn = $('btn-forget-folder');
   if (!label || !btn) return;
   if (!fsAccessSupported()) {
     btn.style.display = 'none';
-    label.textContent = 'このブラウザはフォルダへの直接保存に対応していないため、自動ダウンロードで保存します。大きな動画はWindowsのChrome / Edgeで受け取るのがおすすめです。';
+    if (reuseBtn) reuseBtn.style.display = 'none';
+    if (forgetBtn) forgetBtn.style.display = 'none';
+    label.textContent = fsAccessBlockReason();
     return;
   }
   btn.style.display = '';
   btn.textContent = saveDirHandle ? '保存先フォルダを変更する' : '保存先フォルダを選ぶ';
-  label.textContent = saveDirHandle
-    ? '保存先: フォルダ「' + (saveDirHandle.name || '') + '」に直接書き込みます。大きな動画もメモリを圧迫せずに受け取れます。'
-    : '保存先フォルダは未選択です（自動ダウンロードで保存します）。保存先フォルダを選ぶと大きな動画も送れます。';
+  if (reuseBtn) {
+    const showReuse = !!storedDirHandle && !saveDirHandle;
+    reuseBtn.style.display = showReuse ? '' : 'none';
+    if (showReuse) reuseBtn.textContent = '前回のフォルダ「' + (storedDirHandle.name || '') + '」を使う（許可を出す）';
+  }
+  if (forgetBtn) forgetBtn.style.display = storedDirHandle ? '' : 'none';
+  let text;
+  if (saveDirHandle) {
+    text = '保存先: フォルダ「' + (saveDirHandle.name || '') + '」に直接書き込みます。大きな動画もメモリを圧迫せずに受け取れます。次回からは自動でこのフォルダを使います。';
+  } else if (storedDirHandle) {
+    text = '前回の保存先フォルダ「' + (storedDirHandle.name || '') + '」が残っています。「前回のフォルダを使う」ボタンを押して許可を出すと、フォルダへ直接保存できます。許可が出るまでは自動ダウンロードで保存します。';
+  } else {
+    text = '保存先フォルダは未選択です（自動ダウンロードで保存します）。保存先フォルダを選ぶと大きな動画も送れます。選んだフォルダは次回から自動で使われます。';
+  }
+  if (folderNotice) text += ' 【お知らせ】' + folderNotice;
+  label.textContent = text;
 }
-async function chooseSaveFolder() {
-  if (!fsAccessSupported()) { updateSaveFolderUI(); return false; }
+/* Must be called synchronously inside a click handler: showDirectoryPicker
+   requires transient user activation, which is lost after any await. */
+function startFolderPickerSync() {
+  const opts = { mode: 'readwrite' };
+  const startIn = saveDirHandle || storedDirHandle;
+  if (startIn) opts.startIn = startIn;
+  return window.showDirectoryPicker(opts);
+}
+async function applyFolderPicker(pickerPromise) {
   try {
-    const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
+    const handle = await pickerPromise;
     saveDirHandle = handle;
+    storedDirHandle = handle;
+    folderNotice = '';
+    try { await idbPutSaveDir(handle); } catch (e) { /* remembering is best-effort; this session still works */ }
     updateSaveFolderUI();
-    setStatus('保存先フォルダ「' + (handle.name || '') + '」を選びました', 'ok');
+    setStatus('保存先フォルダ「' + (handle.name || '') + '」を選びました。次回からは自動でこのフォルダを使います', 'ok');
     return true;
   } catch (e) {
+    folderNotice = explainFolderError(e);
     updateSaveFolderUI();
-    if (e && e.name === 'AbortError') setStatus('フォルダ選択をキャンセルしました。自動ダウンロードで保存します', '');
-    else setStatus('フォルダを選べませんでした（' + (e && e.message ? e.message : e) + '）。自動ダウンロードで保存します', 'err');
+    setStatus(folderNotice, (e && e.name === 'AbortError') ? '' : 'err');
     return false;
   }
+}
+function chooseSaveFolder() {
+  if (!fsAccessSupported()) {
+    folderNotice = fsAccessBlockReason();
+    updateSaveFolderUI();
+    setStatus(folderNotice, 'err');
+    return Promise.resolve(false);
+  }
+  let pickerPromise;
+  try {
+    pickerPromise = startFolderPickerSync();
+  } catch (e) {
+    folderNotice = explainFolderError(e);
+    updateSaveFolderUI();
+    setStatus(folderNotice, 'err');
+    return Promise.resolve(false);
+  }
+  return applyFolderPicker(pickerPromise);
+}
+function reuseStoredFolder() {
+  const dir = storedDirHandle;
+  if (!dir) return chooseSaveFolder();
+  let permPromise;
+  try {
+    permPromise = (typeof dir.requestPermission === 'function')
+      ? dir.requestPermission({ mode: 'readwrite' })
+      : Promise.resolve('granted');
+  } catch (e) {
+    folderNotice = explainFolderError(e);
+    updateSaveFolderUI();
+    setStatus(folderNotice, 'err');
+    return Promise.resolve(false);
+  }
+  return (async () => {
+    try {
+      const perm = await permPromise;
+      if (perm === 'granted') {
+        saveDirHandle = dir;
+        folderNotice = '';
+        updateSaveFolderUI();
+        setStatus('前回の保存先フォルダ「' + (dir.name || '') + '」を使います', 'ok');
+        return true;
+      }
+      folderNotice = 'フォルダ「' + (dir.name || '') + '」への許可が出ませんでした。自動ダウンロードで保存します。別のフォルダを選ぶ場合は「保存先フォルダを選ぶ」を押してください。';
+      updateSaveFolderUI();
+      setStatus(folderNotice, 'err');
+      return false;
+    } catch (e) {
+      folderNotice = explainFolderError(e);
+      updateSaveFolderUI();
+      setStatus(folderNotice, 'err');
+      return false;
+    }
+  })();
+}
+async function forgetStoredFolder() {
+  storedDirHandle = null;
+  saveDirHandle = null;
+  folderNotice = '';
+  try { await idbDeleteSaveDir(); } catch (e) {}
+  updateSaveFolderUI();
+  setStatus('保存先フォルダの記憶を消しました。自動ダウンロードで保存します', '');
+}
+async function restoreStoredFolder() {
+  if (!fsAccessSupported()) { updateSaveFolderUI(); return; }
+  let handle = null;
+  try { handle = await idbGetSaveDir(); } catch (e) { handle = null; }
+  if (!handle || typeof handle !== 'object') { updateSaveFolderUI(); return; }
+  storedDirHandle = handle;
+  const perm = await dirPermission(handle);
+  if (perm === 'granted') {
+    saveDirHandle = handle;
+  } else if (perm === 'denied') {
+    folderNotice = '前回のフォルダ「' + (handle.name || '') + '」への許可が切れています。下のボタンから許可を出し直すか、別のフォルダを選んでください。許可が出るまでは自動ダウンロードで保存します。';
+  }
+  updateSaveFolderUI();
 }
 async function openDiskWriter(state) {
   const dir = saveDirHandle;
   if (!dir) return false;
   try {
-    if (typeof dir.queryPermission === 'function') {
-      const perm = await dir.queryPermission({ mode: 'readwrite' });
-      if (perm !== 'granted') throw new Error('フォルダへの書き込み許可がありません');
+    const perm = await dirPermission(dir);
+    if (perm !== 'granted') {
+      // No user gesture is available mid-transfer, so permission cannot be
+      // re-requested here. Fall back to download saving for this file and
+      // surface the one-click re-grant button for the next file.
+      storedDirHandle = dir;
+      saveDirHandle = null;
+      folderNotice = 'フォルダ「' + (dir.name || '') + '」の許可が切れているため、このファイルは自動ダウンロードで保存します。受信画面の「前回のフォルダを使う」ボタンを押すと、次のファイルからフォルダ保存に戻ります。';
+      updateSaveFolderUI();
+      throw new Error('フォルダへの書き込み許可がありません');
     }
     const opened = await uniqueFileHandle(dir, sanitizeFileName(state.meta.name));
     const writable = await opened.handle.createWritable({ keepExistingData: false });
@@ -340,6 +519,10 @@ async function openDiskWriter(state) {
     return true;
   } catch (e) {
     state.diskError = e;
+    if (e && (e.name === 'NotAllowedError' || e.name === 'SecurityError')) {
+      folderNotice = explainFolderError(e);
+      updateSaveFolderUI();
+    }
     return false;
   }
 }
@@ -594,6 +777,8 @@ let pc = null, dc = null, sessionId = null, role = null;
 let recvState = null;
 let recvChain = Promise.resolve();
 let saveDirHandle = null;
+let storedDirHandle = null;
+let folderNotice = '';
 let scanStream = null, scanTimer = null;
 let mqtt = null, roomCode = null, topics = null;
 let remoteReady = false, pendingCandidates = [], roomClosed = false;
@@ -742,7 +927,7 @@ async function handleDCMessage(data) {
       if (saveDirHandle) {
         const ok = await openDiskWriter(recvState);
         if (!ok) {
-          $('recv-label').textContent = 'フォルダへ書き込めないため、メモリ方式で受け取ります: ' + msg.name;
+          $('recv-label').textContent = 'フォルダへ書き込めないため、自動ダウンロードで受け取ります: ' + msg.name + (recvState.diskError ? '（理由: ' + (recvState.diskError.message || recvState.diskError) + '）' : '');
         }
       }
     } else if (msg.t === 'ack') {
@@ -826,7 +1011,7 @@ function saveMemoryReceive(state, note) {
   const auto = document.createElement('a');
   auto.href = url; auto.download = meta.name;
   document.body.appendChild(auto); auto.click(); auto.remove();
-  $('recv-label').textContent = '受信完了: ' + meta.name + (note || '');
+  $('recv-label').textContent = '受信完了: ' + meta.name + (note || '') + '（ダウンロードが始まらない場合は、上の一覧のリンクを押してください）';
 }
 async function finalizeReceive(state) {
   const meta = state.meta;
@@ -1064,13 +1249,19 @@ function wireIce() {
 }
 
 /* ---- Receiver (room host, offerer) ---- */
-async function startReceive() {
+async function startReceive(folderPickPromise) {
   role = 'recv';
   showPanel('recv');
   updateSaveFolderUI();
-  if (fsAccessSupported()) {
+  if (folderPickPromise) {
+    // The picker was already opened synchronously in the click handler
+    // (transient activation); here we only await its result.
     setStatus('保存先フォルダを選んでください（キャンセルすると自動ダウンロードになります）', '');
-    await chooseSaveFolder();
+    await applyFolderPicker(folderPickPromise);
+  } else if (!fsAccessSupported()) {
+    setStatus(fsAccessBlockReason(), '');
+  } else if (!saveDirHandle && storedDirHandle) {
+    setStatus('前回のフォルダを使う場合は「前回のフォルダを使う」ボタンを押してください。押さない場合は自動ダウンロードで保存します', '');
   }
   roomCode = makeRoomCode();
   topics = roomTopics(roomCode);
@@ -1328,9 +1519,22 @@ function guard(fn) {
 }
 function init() {
   $('btn-send-mode').addEventListener('click', () => startSend(null));
-  $('btn-recv-mode').addEventListener('click', guard(startReceive));
-  $('btn-choose-folder').addEventListener('click', guard(chooseSaveFolder));
+  $('btn-recv-mode').addEventListener('click', () => {
+    // Open the folder picker synchronously in this click handler, before any
+    // await: showDirectoryPicker needs transient user activation.
+    let pick = null;
+    if (fsAccessSupported() && !saveDirHandle && !storedDirHandle) {
+      try { pick = startFolderPickerSync(); } catch (e) { folderNotice = explainFolderError(e); }
+    }
+    guard(startReceive)(pick);
+  });
+  $('btn-choose-folder').addEventListener('click', () => { chooseSaveFolder(); });
+  $('btn-reuse-folder').addEventListener('click', () => { reuseStoredFolder(); });
+  $('btn-forget-folder').addEventListener('click', guard(forgetStoredFolder));
+  const verEl = $('app-version');
+  if (verEl) verEl.textContent = 'シュン転送 ' + APP_VERSION;
   updateSaveFolderUI();
+  restoreStoredFolder();
   $('btn-home1').addEventListener('click', () => location.href = location.pathname);
   $('btn-home2').addEventListener('click', () => location.href = location.pathname);
   $('join-btn').addEventListener('click', guard(async () => joinRoom($('room-input').value)));
