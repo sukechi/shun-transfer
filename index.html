@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="shun-version" content="2026-12-12-secfix1">
+<meta name="shun-version" content="2026-12-12-iphone-large1">
 <title>シュン転送 — 端末同士でAirDrop風にファイルを送る</title>
 <style>
   * { box-sizing: border-box; }
@@ -288,7 +288,11 @@ function progressSuffix(doneBytes, totalBytes, startedAt) {
   return sp ? '（' + sp + (eta ? '・' + eta : '') + '）' : '';
 }
 /* --- Save-to-folder (File System Access API) helpers --- */
-const APP_VERSION = '2026-12-12 セキュリティ修正版';
+const APP_VERSION = '2026-12-12 iPhone大容量対応版';
+const MEMORY_MODE_WARN_BYTES = 200 * 1024 * 1024;
+function isIOSDevice() {
+  return typeof navigator !== 'undefined' && /iPhone|iPad|iPod/.test(navigator.userAgent || '');
+}
 /* Receive safety caps (S2): the peer declares the file size in meta; received
    bytes must never exceed it (the sender transmits exactly file.size bytes,
    and finalizeReceive already requires received === size). Memory-mode
@@ -316,6 +320,12 @@ async function abortReceive(state, reason) {
     state.writable = null;
     try { await w.abort(); } catch (e) { try { await w.close(); } catch (e2) {} }
   }
+  if (state.opfs) {
+    const opfs = state.opfs;
+    state.opfs = null;
+    try { await opfs.writer.abort(); } catch (e) {}
+    await removeOpfsEntry(opfs.name);
+  }
   $('recv-label').textContent = '受信を中断しました: ' + state.meta.name + '（' + reason + '）';
   setStatus('受信を中断しました: ' + reason, 'err');
 }
@@ -325,6 +335,9 @@ function fsAccessSupported() {
 function fsAccessBlockReason() {
   if (typeof window !== 'undefined' && window.isSecureContext === false) {
     return '安全な接続（https）で開いていないため、フォルダへの直接保存を使えません。https://sukechi.github.io/shun-transfer/ を開いてください。';
+  }
+  if (isIOSDevice()) {
+    return 'iPhoneで受け取る場合は、届いたファイルは「ファイル」アプリに保存されます（写真アプリには直接入りません）。大きなファイルは端末内の保存領域へ書き込みながら受け取るため、メモリ上限なく受け取れます（空き容量の範囲内）。転送中はこの画面を開いたままにしてください。';
   }
   return 'このブラウザはフォルダへの直接保存に対応していません（Firefox / Safari など）。自動ダウンロードで保存します。大きな動画をフォルダへ直接保存するには、WindowsのChrome / Edgeで開いてください。';
 }
@@ -591,6 +604,214 @@ async function openDiskWriter(state) {
     }
     return false;
   }
+}
+/* --- OPFS streaming receive (iPhone / browsers without folder saving) ---
+   Incoming chunks are written to a disk-backed OPFS file instead of RAM, so
+   multi-GB files can be received on iPhone. Write path selection:
+   - FileSystemFileHandle.createWritable() when present (Safari 26+, Chrome,
+     Firefox) — main-thread async writer, same shape as folder mode.
+   - Otherwise a dedicated Worker using createSyncAccessHandle() (iOS Safari
+     15.2+; fully synchronous methods since 16.4, promise-returning before —
+     both are awaited). Worker is inlined via Blob URL (single-file app).
+   The OPFS entry uses a generated safe temp name; the peer-supplied name is
+   only used (sanitized) as the download name at save time. SHA-256 is
+   computed incrementally while writing, exactly like folder mode. */
+const OPFS_TEMP_PREFIX = 'shun-recv-';
+function opfsSupported() {
+  return typeof navigator !== 'undefined' && !!(navigator.storage && typeof navigator.storage.getDirectory === 'function');
+}
+async function opfsFreeBytes() {
+  try {
+    if (navigator.storage && typeof navigator.storage.estimate === 'function') {
+      const e = await navigator.storage.estimate();
+      if (e && typeof e.quota === 'number' && typeof e.usage === 'number') return e.quota - e.usage;
+    }
+  } catch (e) {}
+  return null;
+}
+async function removeOpfsEntry(name) {
+  if (!opfsSupported() || !name) return;
+  try {
+    const root = await navigator.storage.getDirectory();
+    await root.removeEntry(name);
+  } catch (e) {}
+}
+async function cleanupStaleOpfsEntries() {
+  if (!opfsSupported()) return;
+  try {
+    const root = await navigator.storage.getDirectory();
+    const names = [];
+    if (typeof root.entries === 'function') {
+      for await (const entry of root.entries()) { if (entry && entry[0]) names.push(entry[0]); }
+    } else if (typeof root.keys === 'function') {
+      for await (const name of root.keys()) names.push(name);
+    }
+    for (const name of names) {
+      if (typeof name === 'string' && name.indexOf(OPFS_TEMP_PREFIX) === 0) await removeOpfsEntry(name);
+    }
+  } catch (e) {}
+}
+const OPFS_WORKER_SOURCE = [
+  'let access = null, offset = 0, entryName = "";',
+  'async function maybeAwait(v) { if (v && typeof v.then === "function") await v; }',
+  'self.onmessage = async function (e) {',
+  '  const m = e.data || {};',
+  '  try {',
+  '    if (m.cmd === "open") {',
+  '      entryName = m.name;',
+  '      const root = await navigator.storage.getDirectory();',
+  '      const fh = await root.getFileHandle(entryName, { create: true });',
+  '      access = await fh.createSyncAccessHandle();',
+  '      await maybeAwait(access.truncate(0));',
+  '      offset = 0;',
+  '      self.postMessage({ cmd: "open", ok: true });',
+  '    } else if (m.cmd === "write") {',
+  '      const buf = new Uint8Array(m.buf);',
+  '      await maybeAwait(access.write(buf, { at: offset }));',
+  '      offset += buf.length;',
+  '      self.postMessage({ cmd: "write", ok: true, written: offset });',
+  '    } else if (m.cmd === "close") {',
+  '      await maybeAwait(access.flush());',
+  '      await maybeAwait(access.close());',
+  '      access = null;',
+  '      self.postMessage({ cmd: "close", ok: true });',
+  '    } else if (m.cmd === "abort") {',
+  '      try { if (access) await maybeAwait(access.close()); } catch (_) {}',
+  '      access = null;',
+  '      try { const root = await navigator.storage.getDirectory(); await root.removeEntry(entryName); } catch (_) {}',
+  '      self.postMessage({ cmd: "abort", ok: true });',
+  '    }',
+  '  } catch (err) {',
+  '    self.postMessage({ cmd: m.cmd, ok: false, error: String((err && err.message) || err) });',
+  '  }',
+  '};'
+].join('\n');
+function makeOpfsWorkerWriter(tempName) {
+  const url = URL.createObjectURL(new Blob([OPFS_WORKER_SOURCE], { type: 'text/javascript' }));
+  const worker = new Worker(url);
+  let pending = null;
+  worker.onmessage = (e) => {
+    const m = e.data || {};
+    if (!pending) return;
+    const p = pending; pending = null;
+    if (m.ok) p.resolve(m); else p.reject(new Error(m.error || 'OPFS書き込みエラー'));
+  };
+  worker.onerror = (e) => {
+    if (pending) { const p = pending; pending = null; p.reject(new Error((e && e.message) || 'OPFSワーカーエラー')); }
+  };
+  function call(msg, transfer) {
+    return new Promise((resolve, reject) => {
+      pending = { resolve, reject };
+      try { worker.postMessage(msg, transfer || []); } catch (err) { pending = null; reject(err); }
+    });
+  }
+  return {
+    kind: 'worker',
+    async open() { await call({ cmd: 'open', name: tempName }); },
+    async write(chunk) {
+      const copy = chunk.slice();
+      await call({ cmd: 'write', buf: copy.buffer }, [copy.buffer]);
+    },
+    async close() { await call({ cmd: 'close' }); worker.terminate(); URL.revokeObjectURL(url); },
+    async abort() {
+      try { await call({ cmd: 'abort' }); } catch (e) {}
+      worker.terminate(); URL.revokeObjectURL(url);
+    }
+  };
+}
+async function openOpfsWriter(state) {
+  if (!opfsSupported()) return { ok: false, unavailable: true };
+  const size = state.meta.size;
+  try { if (navigator.storage && typeof navigator.storage.persist === 'function') await navigator.storage.persist(); } catch (e) {}
+  const free = await opfsFreeBytes();
+  if (free !== null && free < size) {
+    return { ok: false, storageShort: true, free };
+  }
+  const tempName = OPFS_TEMP_PREFIX + makeId() + '-' + Date.now() + '.part';
+  try {
+    const root = await navigator.storage.getDirectory();
+    const fileHandle = await root.getFileHandle(tempName, { create: true });
+    let writer;
+    if (typeof fileHandle.createWritable === 'function') {
+      const writable = await fileHandle.createWritable({ keepExistingData: false });
+      writer = {
+        kind: 'writable',
+        write: (chunk) => writable.write(chunk),
+        close: () => writable.close(),
+        abort: async () => { try { await writable.abort(); } catch (e) { try { await writable.close(); } catch (e2) {} } }
+      };
+    } else if (typeof Worker !== 'undefined') {
+      writer = makeOpfsWorkerWriter(tempName);
+      await writer.open();
+    } else {
+      await removeOpfsEntry(tempName);
+      return { ok: false, unavailable: true };
+    }
+    state.mode = 'opfs';
+    state.opfs = { name: tempName, fileHandle, writer };
+    state.opfsBytes = 0;
+    return { ok: true };
+  } catch (e) {
+    await removeOpfsEntry(tempName);
+    state.opfsError = e;
+    return { ok: false, error: e };
+  }
+}
+async function cleanupOpfsState(state) {
+  if (!state || !state.opfs) return;
+  const opfs = state.opfs;
+  state.opfs = null;
+  await removeOpfsEntry(opfs.name);
+}
+async function recoverFromOpfsError(state, err, failedChunk) {
+  state.opfsError = err;
+  let recovered = false;
+  try {
+    if (state.opfs && state.opfs.writer) { try { await state.opfs.writer.abort(); } catch (e) {} }
+    const f = await state.opfs.fileHandle.getFile();
+    if (f.size >= state.opfsBytes && f.size <= state.opfsBytes + failedChunk.length && state.received <= MEMORY_RECEIVE_MAX_BYTES) {
+      const buf = new Uint8Array(await f.arrayBuffer());
+      state.chunks = buf.length ? [buf] : [];
+      const rest = failedChunk.subarray(buf.length - state.opfsBytes);
+      if (rest.length) state.chunks.push(rest);
+      state.hasher = createSha256();
+      if (buf.length) state.hasher.update(buf);
+      if (rest.length) state.hasher.update(rest);
+      recovered = true;
+    }
+  } catch (e) { recovered = false; }
+  await cleanupOpfsState(state);
+  if (recovered) {
+    state.mode = 'memory';
+    $('recv-label').textContent = '端末内への書き込みでエラーが出たため、メモリ方式に切り替えました: ' + state.meta.name;
+    setStatus('書き込みエラーのためメモリ方式に切り替えました（' + (err && err.message ? err.message : err) + '）', 'err');
+  } else {
+    state.mode = 'failed';
+    state.chunks = [];
+    state.failureReason = '端末内への書き込みに失敗しました（' + (err && err.message ? err.message : err) + '）。端末の空き容量を確認して、もう一度送ってもらってください';
+    $('recv-label').textContent = '受信失敗: ' + state.meta.name;
+    setStatus('受信を中断しました: ' + state.failureReason, 'err');
+  }
+}
+async function saveOpfsReceive(state, note) {
+  const meta = state.meta;
+  const file = await state.opfs.fileHandle.getFile();
+  const url = URL.createObjectURL(file);
+  const li = document.createElement('li');
+  const safeName = sanitizeFileName(meta.name);
+  const a = document.createElement('a');
+  a.href = url; a.download = safeName; a.textContent = meta.name + ' (' + formatBytes(meta.size) + ') を保存' + (note || '');
+  a.addEventListener('click', () => {
+    setTimeout(async () => { try { URL.revokeObjectURL(url); } catch (e) {} await cleanupOpfsState(state); }, 60000);
+  });
+  li.appendChild(a);
+  $('recv-list').appendChild(li);
+  const auto = document.createElement('a');
+  auto.href = url; auto.download = safeName;
+  document.body.appendChild(auto); auto.click(); auto.remove();
+  $('recv-label').textContent = '受信完了: ' + meta.name + (note || '') + (isIOSDevice()
+    ? '（「ファイル」アプリに保存されます。保存が始まらない場合は、上の一覧のリンクを押してください）'
+    : '（ダウンロードが始まらない場合は、上の一覧のリンクを押してください）');
 }
 function makeId() {
   const a = new Uint8Array(4);
@@ -962,13 +1183,18 @@ function setupDC(channel) {
     updateStagedUI();
     for (const id of Array.from(pendingAcks.keys())) resolveAck({ id, ok: false, reason: '接続が切れました' });
     releaseWakeLock();
-    if (recvState && recvState.mode === 'disk' && recvState.writable) {
+    if (recvState && ((recvState.mode === 'disk' && recvState.writable) || (recvState.mode === 'opfs' && recvState.opfs))) {
       const w = recvState.writable;
+      const opfs = recvState.opfs;
       recvState.writable = null;
+      recvState.opfs = null;
       recvState.mode = 'failed';
       recvState.failureReason = '接続が切れたため受信を中断しました';
       $('recv-label').textContent = '接続が切れたため受信を中断しました: ' + recvState.meta.name;
-      recvChain = recvChain.then(async () => { try { await w.abort(); } catch (e) {} });
+      recvChain = recvChain.then(async () => {
+        if (w) { try { await w.abort(); } catch (e) {} }
+        if (opfs) { try { await opfs.writer.abort(); } catch (e) {} await removeOpfsEntry(opfs.name); }
+      });
     }
   };
   dc.onmessage = onDCMessage;
@@ -992,7 +1218,8 @@ async function handleDCMessage(data) {
       recvState = {
         meta, chunks: [], received: 0, mode: 'memory',
         writable: null, fileHandle: null, savedName: null, dirName: '',
-        diskBytes: 0, diskError: null, failureReason: null, startedAt: Date.now(), lastLabelAt: 0,
+        diskBytes: 0, diskError: null, opfs: null, opfsBytes: 0, opfsError: null,
+        failureReason: null, startedAt: Date.now(), lastLabelAt: 0,
         hasher: createSha256()
       };
       acquireWakeLock();
@@ -1005,8 +1232,17 @@ async function handleDCMessage(data) {
           $('recv-label').textContent = 'フォルダへ書き込めないため、自動ダウンロードで受け取ります: ' + meta.name + (recvState.diskError ? '（理由: ' + (recvState.diskError.message || recvState.diskError) + '）' : '');
         }
       }
+      if (recvState.mode === 'memory') {
+        const opfsRes = await openOpfsWriter(recvState);
+        if (opfsRes && opfsRes.storageShort && meta.size > MEMORY_RECEIVE_MAX_BYTES) {
+          await abortReceive(recvState, '端末の空き容量が足りないため受け取れません（ファイル ' + formatBytes(meta.size) + '、空き約 ' + formatBytes(opfsRes.free) + '）。不要なファイルを消して空きを作るか、Windowsで受け取ってください');
+        }
+      }
       if (recvState.mode === 'memory' && meta.size > MEMORY_RECEIVE_MAX_BYTES) {
         await abortReceive(recvState, 'ファイルが大きすぎてこの端末のメモリでは受け取れません（' + formatBytes(meta.size) + '、上限 ' + formatBytes(MEMORY_RECEIVE_MAX_BYTES) + '）。WindowsのChrome / Edgeで保存先フォルダを選んで受け取ってください');
+      }
+      if (recvState.mode === 'memory' && meta.size > MEMORY_MODE_WARN_BYTES) {
+        $('recv-label').textContent += '（大きいファイルのため、この端末ではメモリの都合で途中で止まる可能性があります。止まった場合はWindowsで受け取ってください）';
       }
     } else if (msg.t === 'ack') {
       resolveAck(msg);
@@ -1031,7 +1267,7 @@ async function handleDCMessage(data) {
   updateBar('recv-bar', pct);
   if (Date.now() - state.lastLabelAt > 250 || state.received >= state.meta.size) {
     state.lastLabelAt = Date.now();
-    $('recv-label').textContent = '受信中: ' + state.meta.name + ' ' + formatBytes(state.received) + ' / ' + formatBytes(state.meta.size) + progressSuffix(state.received, state.meta.size, state.startedAt) + (state.mode === 'disk' ? '（フォルダへ書き込み中）' : '');
+    $('recv-label').textContent = '受信中: ' + state.meta.name + ' ' + formatBytes(state.received) + ' / ' + formatBytes(state.meta.size) + progressSuffix(state.received, state.meta.size, state.startedAt) + (state.mode === 'disk' ? '（フォルダへ書き込み中）' : (state.mode === 'opfs' ? '（端末内へ書き込み中）' : ''));
   }
   if (state.mode === 'disk') {
     if (chunk.length) {
@@ -1041,6 +1277,16 @@ async function handleDCMessage(data) {
         state.hasher.update(chunk);
       } catch (e) {
         await recoverFromDiskError(state, e, chunk);
+      }
+    }
+  } else if (state.mode === 'opfs') {
+    if (chunk.length) {
+      try {
+        await state.opfs.writer.write(chunk);
+        state.opfsBytes += chunk.length;
+        state.hasher.update(chunk);
+      } catch (e) {
+        await recoverFromOpfsError(state, e, chunk);
       }
     }
   } else if (state.mode === 'memory') {
@@ -1101,7 +1347,9 @@ function saveMemoryReceive(state, note) {
   const auto = document.createElement('a');
   auto.href = url; auto.download = safeName;
   document.body.appendChild(auto); auto.click(); auto.remove();
-  $('recv-label').textContent = '受信完了: ' + meta.name + (note || '') + '（ダウンロードが始まらない場合は、上の一覧のリンクを押してください）';
+  $('recv-label').textContent = '受信完了: ' + meta.name + (note || '') + (isIOSDevice()
+    ? '（「ファイル」アプリに保存されます。保存が始まらない場合は、上の一覧のリンクを押してください）'
+    : '（ダウンロードが始まらない場合は、上の一覧のリンクを押してください）');
 }
 async function finalizeReceive(state) {
   const meta = state.meta;
@@ -1160,6 +1408,43 @@ async function finalizeReceive(state) {
         ackReason = 'フォルダへの保存を完了できませんでした';
         const li = document.createElement('li');
         li.textContent = '保存失敗: ' + meta.name + ' — フォルダへの保存を完了できませんでした（' + (e && e.message ? e.message : e) + '）';
+        $('recv-list').appendChild(li);
+        $('recv-label').textContent = '受信失敗: ' + meta.name;
+        setStatus('保存に失敗しました: ' + meta.name, 'err');
+      }
+    }
+  } else if (state.mode === 'opfs') {
+    try {
+      await state.opfs.writer.close();
+      if (hashOk === false || !sizeOk) {
+        await cleanupOpfsState(state);
+        ackOk = false;
+        ackReason = problems.join('。');
+        const li = document.createElement('li');
+        li.textContent = '受信失敗: ' + meta.name + ' — ' + (hashOk === false ? '中身が一致しませんでした（転送中に壊れた可能性があります）' : 'サイズが一致しませんでした') + '。送る側にもう一度送ってもらってください';
+        $('recv-list').appendChild(li);
+        $('recv-label').textContent = '受信失敗（' + (hashOk === false ? '中身不一致' : 'サイズ不一致') + '）: ' + meta.name;
+        setStatus('受信に失敗しました。送る側にもう一度送ってもらってください', 'err');
+      } else {
+        await saveOpfsReceive(state, sizeNote + hashNote);
+      }
+    } catch (e) {
+      let recovered = false;
+      try {
+        const f = await state.opfs.fileHandle.getFile();
+        if (f.size === state.received && state.received <= MEMORY_RECEIVE_MAX_BYTES && hashOk !== false) {
+          state.chunks = [new Uint8Array(await f.arrayBuffer())];
+          recovered = true;
+        }
+      } catch (e2) { recovered = false; }
+      await cleanupOpfsState(state);
+      if (recovered) {
+        saveMemoryReceive(state, sizeNote + hashNote);
+      } else {
+        ackOk = false;
+        ackReason = '端末内への保存を完了できませんでした';
+        const li = document.createElement('li');
+        li.textContent = '保存失敗: ' + meta.name + ' — 端末内への保存を完了できませんでした（' + (e && e.message ? e.message : e) + '）';
         $('recv-list').appendChild(li);
         $('recv-label').textContent = '受信失敗: ' + meta.name;
         setStatus('保存に失敗しました: ' + meta.name, 'err');
@@ -1736,6 +2021,7 @@ function init() {
   if (verEl) verEl.textContent = 'シュン転送 ' + APP_VERSION;
   updateSaveFolderUI();
   restoreStoredFolder();
+  cleanupStaleOpfsEntries();
   $('btn-home1').addEventListener('click', () => location.href = location.pathname);
   $('btn-home2').addEventListener('click', () => location.href = location.pathname);
   $('join-btn').addEventListener('click', guard(async () => joinRoom($('room-input').value)));
