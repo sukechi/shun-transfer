@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="shun-version" content="2026-12-12-iphone-large1">
+<meta name="shun-version" content="2026-12-12-room-lock1">
 <title>シュン転送 — 端末同士でAirDrop風にファイルを送る</title>
 <style>
   * { box-sizing: border-box; }
@@ -130,7 +130,8 @@
       <div class="qr" id="recv-qr"></div>
       <p class="room-label">部屋コード（QRが読めないとき用）</p>
       <div class="room-code" id="room-display">------</div>
-      <p class="note" style="text-align:center">送る側はQRを読むか、部屋コードを入力します。同じWi-Fiでなくてもつながります。</p>
+      <p class="note" style="text-align:center">送る側はQRを読むか、部屋コードを入力します。同じWi-Fiでなくてもつながります。接続できると部屋はロックされ、他の人は入れなくなります（部屋は5分で期限切れになります）。</p>
+      <div class="row"><button id="btn-new-room" style="display:none">新しい部屋を作る</button></div>
     </div>
     <div class="card">
       <div class="step">STEP 2</div>
@@ -288,7 +289,7 @@ function progressSuffix(doneBytes, totalBytes, startedAt) {
   return sp ? '（' + sp + (eta ? '・' + eta : '') + '）' : '';
 }
 /* --- Save-to-folder (File System Access API) helpers --- */
-const APP_VERSION = '2026-12-12 iPhone大容量対応版';
+const APP_VERSION = '2026-12-12 接続ロック版';
 const MEMORY_MODE_WARN_BYTES = 200 * 1024 * 1024;
 function isIOSDevice() {
   return typeof navigator !== 'undefined' && /iPhone|iPad|iPod/.test(navigator.userAgent || '');
@@ -1069,6 +1070,8 @@ let folderNotice = '';
 let scanStream = null, scanTimer = null;
 let mqtt = null, roomCode = null, topics = null;
 let remoteReady = false, pendingCandidates = [], roomClosed = false;
+let pairingLocked = false, pairedOnce = false, roomCloseSeen = false, roomExpireTimer = null;
+let ROOM_TTL_MS = 5 * 60 * 1000; // 部屋の有効期限（接続が成立しないまま過ぎたら部屋を閉じる）
 let brokerIndex = -1, offerCode = null, answeredOffer = false, joinTimer = null, offerWaitResolve = null;
 const pendingAcks = new Map();
 let wakeLock = null, transferActive = false;
@@ -1172,14 +1175,28 @@ function setupDC(channel) {
   dc.binaryType = 'arraybuffer';
   dc.bufferedAmountLowThreshold = 262144;
   dc.onopen = () => {
+    pairedOnce = true;
+    lockRoom(); // 接続成立で部屋をロックする（他の人はもう入れない）
     setStatus('接続できました。シュンと送れます', 'ok');
     showConnType();
-    closeRoom();
     if (role === 'send') { $('send-step3').style.display = 'block'; $('file-input').disabled = false; $('send-btn').disabled = false; updateStagedUI(); guard(drainSendQueue)(); }
-    if (role === 'recv') { $('recv-wait').textContent = '接続できました。ファイルが届くのを待っています…'; }
+    if (role === 'recv') { $('recv-wait').textContent = '接続できました（部屋はロック済みです。他の人は入れません）。ファイルが届くのを待っています…'; }
   };
   dc.onclose = () => {
     setStatus('接続が終了しました', '');
+    if (pairedOnce) {
+      // 切断後も部屋コードは再利用しない（ロック維持）。新しい部屋を明示的に作ってもらう
+      pairedOnce = false;
+      pairingLocked = true;
+      stopRoomExpiry();
+      if (role === 'recv') {
+        $('recv-wait').textContent = '接続が切れました。この部屋コードはもう使えません。下の「新しい部屋を作る」を押して、新しいQRと部屋コードを送る側に伝えてください。';
+        const nb = $('btn-new-room'); if (nb) nb.style.display = 'block';
+        setStatus('接続が切れました。新しい部屋を作ってください', 'err');
+      } else if (role === 'send') {
+        setStatus('接続が切れました。この部屋コードはもう使えません。受け取る側に新しい部屋を作ってもらって、新しいコードで入ってください（送信待ちのファイルはそのまま残ります）', 'err');
+      }
+    }
     updateStagedUI();
     for (const id of Array.from(pendingAcks.keys())) resolveAck({ id, ok: false, reason: '接続が切れました' });
     releaseWakeLock();
@@ -1717,6 +1734,47 @@ function closeRoom() {
   try { mqtt.publish(topics.ctrl, JSON.stringify({ t: 'close' })); } catch (e) {}
   setTimeout(() => { if (mqtt) { mqtt.close(); mqtt = null; } }, 800);
 }
+function stopRoomExpiry() { if (roomExpireTimer) { clearTimeout(roomExpireTimer); roomExpireTimer = null; } }
+/* 接続ロック: ペアリング成立後は部屋への参加を一切受け付けない。
+   部屋コードは1回限りで、第三者は応答を得られない。 */
+function lockRoom() {
+  pairingLocked = true;
+  stopRoomExpiry();
+  closeRoom();
+}
+/* 部屋まわりの状態を初期化する（新しい部屋を作る／入り直すとき用）。
+   前の部屋コードは再利用しない。 */
+function resetRoomState() {
+  stopRoomExpiry();
+  stopJoinRetry();
+  const oldPc = pc, oldDc = dc;
+  pc = null; dc = null;
+  roomClosed = false;
+  pairingLocked = false;
+  pairedOnce = false;
+  roomCloseSeen = false;
+  offerCode = null;
+  answeredOffer = false;
+  remoteReady = false;
+  pendingCandidates = [];
+  offerWaitResolve = null;
+  brokerIndex = -1;
+  if (oldDc) { try { oldDc.onclose = null; oldDc.onopen = null; oldDc.onmessage = null; } catch (e) {} }
+  if (oldPc) { try { oldPc.close(); } catch (e) {} }
+  if (mqtt) { try { mqtt.close(); } catch (e) {} mqtt = null; }
+  const nb = $('btn-new-room'); if (nb) nb.style.display = 'none';
+}
+/* 部屋の有効期限切れ: 接続が成立しないまま一定時間過ぎたら部屋を閉じる */
+function expireRoom() {
+  roomExpireTimer = null;
+  if (dc && dc.readyState === 'open') return;
+  pairingLocked = true;
+  closeRoom();
+  $('recv-qr').innerHTML = '<p class="warn" style="text-align:center">部屋の有効期限（5分）が切れました</p>';
+  $('recv-wait').textContent = 'この部屋コードはもう使えません。下の「新しい部屋を作る」を押して、新しいQRと部屋コードを送る側に伝えてください。';
+  const nb = $('btn-new-room'); if (nb) nb.style.display = 'block';
+  setStatus('部屋の有効期限が切れました。新しい部屋を作ってください', 'err');
+}
 async function addRemoteCandidate(cand) {
   if (!pc) return;
   if (!remoteReady) { pendingCandidates.push(cand); return; }
@@ -1736,9 +1794,11 @@ function wireIce() {
 
 /* ---- Receiver (room host, offerer) ---- */
 async function startReceive(folderPickPromise) {
+  resetRoomState();
   role = 'recv';
   showPanel('recv');
   updateSaveFolderUI();
+  $('recv-wait').textContent = '送る側が部屋に入ると自動で接続します。保存先フォルダを選ぶと大きな動画も送れます。選ばない場合は、届いたファイルが自動でダウンロードされます。';
   if (folderPickPromise) {
     // The picker was already opened synchronously in the click handler
     // (transient activation); here we only await its result.
@@ -1759,6 +1819,8 @@ async function startReceive(folderPickPromise) {
   brokerIndex = BROKERS.indexOf(usedUrl);
   const url = location.origin + location.pathname + '?room=' + roomCode + '&b=' + brokerIndex;
   showQR('recv-qr', url);
+  stopRoomExpiry();
+  roomExpireTimer = setTimeout(expireRoom, ROOM_TTL_MS);
   pc = newPC();
   sessionId = makeId();
   setupDC(pc.createDataChannel('shun'));
@@ -1769,6 +1831,7 @@ async function startReceive(folderPickPromise) {
       if (topic === topics.ctrl) {
         const m = JSON.parse(payload);
         if (m.t === 'join') {
+          if (pairingLocked) return; // ロック中・期限切れの部屋には応答しない
           setStatus('送る側が部屋に入りました。接続中…', '');
           if (!offerCode) {
             const offer = await pc.createOffer();
@@ -1778,10 +1841,14 @@ async function startReceive(folderPickPromise) {
           mqtt.publish(topics.offer, offerCode);
         }
       } else if (topic === topics.answer) {
+        if (pairingLocked) return; // 2つ目以降の回答は受け付けない
         const p = await decodePayload(payload);
         if (p.kind === 'answer' && p.id === sessionId) {
-          await pc.setRemoteDescription({ type: 'answer', sdp: p.sdp });
-          await flushCandidates();
+          pairingLocked = true; // ペアリング確定。以後の参加・回答は無視する（ICE候補のみ接続成立まで受ける）
+          try {
+            await pc.setRemoteDescription({ type: 'answer', sdp: p.sdp });
+            await flushCandidates();
+          } catch (e) { pairingLocked = false; throw e; }
           setStatus('接続中…', '');
         }
       } else if (topic === topics.iceSender) {
@@ -1807,6 +1874,8 @@ function stopJoinRetry() { if (joinTimer) { clearInterval(joinTimer); joinTimer 
 async function joinRoom(code, pinnedBroker) {
   const room = normalizeRoomCode(code);
   if (!room) { setStatus('部屋コードは英数字6文字です', 'err'); return; }
+  resetRoomState();
+  role = 'send';
   roomCode = room;
   topics = roomTopics(room);
   answeredOffer = false;
@@ -1827,25 +1896,37 @@ async function joinRoom(code, pinnedBroker) {
       mqtt.onMessage(async (topic, payload) => {
         try {
           if (topic === topics.offer) {
-            if (answeredOffer) return;
+            if (answeredOffer || pairingLocked) return;
             const p = await decodePayload(payload);
             if (p.kind !== 'offer') return;
             answeredOffer = true;
+            pairingLocked = true; // ペアリング確定。以後のオファーは受け付けない
             stopJoinRetry();
-            sessionId = p.id;
-            await pc.setRemoteDescription({ type: 'offer', sdp: p.sdp });
-            await flushCandidates();
-            const answer = await pc.createAnswer();
-            await pc.setLocalDescription(answer);
-            const code2 = await encodePayload({ v: 1, kind: 'answer', id: sessionId, sdp: pc.localDescription.sdp });
-            mqtt.publish(topics.answer, code2);
+            try {
+              sessionId = p.id;
+              await pc.setRemoteDescription({ type: 'offer', sdp: p.sdp });
+              await flushCandidates();
+              const answer = await pc.createAnswer();
+              await pc.setLocalDescription(answer);
+              const code2 = await encodePayload({ v: 1, kind: 'answer', id: sessionId, sdp: pc.localDescription.sdp });
+              mqtt.publish(topics.answer, code2);
+            } catch (e) {
+              // 回答を送る前に失敗したらロックを解き、再送オファーで再試行できるようにする
+              pairingLocked = false; answeredOffer = false;
+              throw e;
+            }
             setStatus('接続中…', '');
             if (offerWaitResolve) offerWaitResolve(true);
           } else if (topic === topics.iceReceiver) {
             await addRemoteCandidate(JSON.parse(payload));
           } else if (topic === topics.ctrl) {
             const m = JSON.parse(payload);
-            if (m.t === 'close' && (!dc || dc.readyState !== 'open')) setStatus('部屋が閉じられました', 'err');
+            if (m.t === 'close' && (!dc || dc.readyState !== 'open')) {
+              // 部屋は閉じている（期限切れ／既に接続済み）。他のブローカーを探しても無駄なので早期に失敗する
+              roomCloseSeen = true;
+              stopJoinRetry();
+              if (offerWaitResolve) offerWaitResolve(false);
+            }
           }
         } catch (e) { setStatus('エラー: ' + (e && e.message ? e.message : e), 'err'); }
       });
@@ -1857,25 +1938,31 @@ async function joinRoom(code, pinnedBroker) {
       const ok = await Promise.race([offerArrived, new Promise(r => setTimeout(() => r(false), 9000))]);
       stopJoinRetry();
       if (ok) return;
-      lastErr = new Error('応答がありませんでした');
+      lastErr = new Error(roomCloseSeen ? '部屋が閉じられていました' : '応答がありませんでした');
       try { mqtt.close(); } catch (e) {}
       mqtt = null;
       try { pc.close(); } catch (e) {}
       pc = null;
-      remoteReady = false; pendingCandidates = [];
+      remoteReady = false; pendingCandidates = []; pairingLocked = false; answeredOffer = false;
+      if (roomCloseSeen) break; // 部屋は閉じている。他のブローカーを探しても見つからない
     } catch (e) {
       lastErr = e;
       stopJoinRetry();
+      pairingLocked = false; answeredOffer = false;
       if (mqtt) { try { mqtt.close(); } catch (e2) {} mqtt = null; }
     }
   }
-  setStatus('接続できませんでした。受け取る側が先に「受け取る」を押しているか、部屋コードが合っているか確認して、もう一度試してください', 'err');
+  if (roomCloseSeen) {
+    setStatus('この部屋は閉じています（期限切れ、または既に接続済みの部屋です）。受け取る側に新しい部屋を作ってもらって、新しい部屋コードで入ってください', 'err');
+  } else {
+    setStatus('相手が見つかりません。部屋コードが合っているか、受け取る側が先に「受け取る」を押しているか確認して、もう一度試してください', 'err');
+  }
 }
 
 /* ---- Legacy fallback (QR two-round) ---- */
 async function legacyStartReceive() {
   $('legacy-recv').style.display = 'block';
-  if (mqtt) { mqtt.close(); mqtt = null; }
+  resetRoomState();
   role = 'recv';
   setStatus('旧方式: 接続用QRを作っています…', '');
   pc = newPC();
@@ -1891,15 +1978,19 @@ async function legacyStartReceive() {
   setStatus('旧方式: 送る側にQRを読ませてください', '');
 }
 async function applyAnswer(text) {
+  if (pairingLocked) { setStatus('既に接続済みです。追加の回答コードは受け付けません', 'err'); return; }
   const payload = await decodePayload(text);
   if (payload.kind !== 'answer' || payload.id !== sessionId) throw new Error('この接続の回答コードではありません');
+  pairingLocked = true;
   await pc.setRemoteDescription({ type: 'answer', sdp: payload.sdp });
   setStatus('接続中…', '');
   $('recv-step2').style.display = 'none';
 }
 async function applyOffer(text) {
+  if (pairingLocked) { setStatus('既に接続済みです。追加の接続コードは受け付けません', 'err'); return; }
   const payload = await decodePayload(text);
   if (payload.kind !== 'offer') throw new Error('接続コードではありません');
+  pairingLocked = true;
   sessionId = payload.id;
   pc = newPC();
   pc.ondatachannel = e => setupDC(e.channel);
@@ -2015,6 +2106,13 @@ function init() {
     guard(startReceive)(pick);
   });
   $('btn-choose-folder').addEventListener('click', () => { chooseSaveFolder(); });
+  $('btn-new-room').addEventListener('click', () => {
+    let pick = null;
+    if (fsAccessSupported() && !saveDirHandle && !storedDirHandle) {
+      try { pick = startFolderPickerSync(); } catch (e) { folderNotice = explainFolderError(e); }
+    }
+    guard(startReceive)(pick);
+  });
   $('btn-reuse-folder').addEventListener('click', () => { reuseStoredFolder(); });
   $('btn-forget-folder').addEventListener('click', guard(forgetStoredFolder));
   const verEl = $('app-version');
