@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="shun-version" content="2026-12-12-dragdrop1">
+<meta name="shun-version" content="2026-12-12-secfix1">
 <title>シュン転送 — 端末同士でAirDrop風にファイルを送る</title>
 <style>
   * { box-sizing: border-box; }
@@ -207,10 +207,31 @@ async function gzipCompress(bytes) {
   const stream = new Blob([bytes]).stream().pipeThrough(cs);
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
-async function gzipDecompress(bytes) {
+/* Signaling payload size caps (S8): SDP+ICE payloads are a few KB to a few
+   tens of KB. Cap both the encoded input and the decompressed output so a
+   hostile broker peer cannot exhaust memory with a zip-bomb payload. */
+const PAYLOAD_MAX_INPUT_CHARS = 512 * 1024;
+const PAYLOAD_MAX_BYTES = 1024 * 1024;
+async function gzipDecompress(bytes, maxBytes) {
   const ds = new DecompressionStream('gzip');
   const stream = new Blob([bytes]).stream().pipeThrough(ds);
-  return new Uint8Array(await new Response(stream).arrayBuffer());
+  const reader = stream.getReader();
+  const parts = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (maxBytes && total > maxBytes) {
+      try { await reader.cancel(); } catch (e) {}
+      throw new Error('接続コードが大きすぎます（上限を超えました）');
+    }
+    parts.push(value);
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) { out.set(p, off); off += p.length; }
+  return out;
 }
 async function encodePayload(obj) {
   const raw = new TextEncoder().encode(JSON.stringify(obj));
@@ -220,10 +241,12 @@ async function encodePayload(obj) {
 }
 async function decodePayload(str) {
   const s = String(str).trim();
+  if (s.length > PAYLOAD_MAX_INPUT_CHARS) throw new Error('接続コードが大きすぎます（上限を超えました）');
   const m = s.match(/^SHUN1\.([gr])\.([A-Za-z0-9_-]+)$/);
   if (!m) throw new Error('コードの形式が違います');
   let bytes = b64urlToBytes(m[2]);
-  if (m[1] === 'g') bytes = await gzipDecompress(bytes);
+  if (bytes.length > PAYLOAD_MAX_BYTES) throw new Error('接続コードが大きすぎます（上限を超えました）');
+  if (m[1] === 'g') bytes = await gzipDecompress(bytes, PAYLOAD_MAX_BYTES);
   return JSON.parse(new TextDecoder().decode(bytes));
 }
 function splitChunks(u8, size) {
@@ -265,7 +288,37 @@ function progressSuffix(doneBytes, totalBytes, startedAt) {
   return sp ? '（' + sp + (eta ? '・' + eta : '') + '）' : '';
 }
 /* --- Save-to-folder (File System Access API) helpers --- */
-const APP_VERSION = '2026-12-12 ドラッグ＆ドロップ対応版';
+const APP_VERSION = '2026-12-12 セキュリティ修正版';
+/* Receive safety caps (S2): the peer declares the file size in meta; received
+   bytes must never exceed it (the sender transmits exactly file.size bytes,
+   and finalizeReceive already requires received === size). Memory-mode
+   receives hold the whole file in RAM (plus a joined copy at save time), so
+   they get an absolute cap; folder mode streams to disk but still aborts on
+   declared-size overrun. */
+const MEMORY_RECEIVE_MAX_BYTES = 512 * 1024 * 1024;
+function validateMeta(msg) {
+  if (!msg || typeof msg !== 'object') return null;
+  const size = msg.size;
+  if (typeof size !== 'number' || !Number.isFinite(size) || size < 0 || Math.floor(size) !== size) return null;
+  const name = typeof msg.name === 'string' ? msg.name.slice(0, 1024) : '';
+  if (!name) return null;
+  const id = typeof msg.id === 'string' ? msg.id.slice(0, 128) : '';
+  const type = typeof msg.type === 'string' ? msg.type.slice(0, 256) : '';
+  const sha256 = (typeof msg.sha256 === 'string' && /^[0-9a-fA-F]{64}$/.test(msg.sha256)) ? msg.sha256 : '';
+  return { t: 'meta', id, name, size, type, sha256 };
+}
+async function abortReceive(state, reason) {
+  state.mode = 'failed';
+  state.failureReason = reason;
+  state.chunks = [];
+  if (state.writable) {
+    const w = state.writable;
+    state.writable = null;
+    try { await w.abort(); } catch (e) { try { await w.close(); } catch (e2) {} }
+  }
+  $('recv-label').textContent = '受信を中断しました: ' + state.meta.name + '（' + reason + '）';
+  setStatus('受信を中断しました: ' + reason, 'err');
+}
 function fsAccessSupported() {
   return typeof window !== 'undefined' && window.isSecureContext !== false && typeof window.showDirectoryPicker === 'function';
 }
@@ -931,21 +984,29 @@ async function handleDCMessage(data) {
     let msg;
     try { msg = JSON.parse(data); } catch (e) { return; }
     if (msg.t === 'meta') {
+      const meta = validateMeta(msg);
+      if (!meta) {
+        setStatus('相手から届いたファイル情報が不正なため、受信を始めませんでした', 'err');
+        return;
+      }
       recvState = {
-        meta: msg, chunks: [], received: 0, mode: 'memory',
+        meta, chunks: [], received: 0, mode: 'memory',
         writable: null, fileHandle: null, savedName: null, dirName: '',
         diskBytes: 0, diskError: null, failureReason: null, startedAt: Date.now(), lastLabelAt: 0,
         hasher: createSha256()
       };
       acquireWakeLock();
       $('recv-progress-wrap').style.display = 'block';
-      $('recv-label').textContent = '受信中: ' + msg.name + ' (' + formatBytes(msg.size) + ')' + (msg.sha256 ? ' 照合コード ' + String(msg.sha256).slice(0, 8) + '…' : '');
+      $('recv-label').textContent = '受信中: ' + meta.name + ' (' + formatBytes(meta.size) + ')' + (meta.sha256 ? ' 照合コード ' + String(meta.sha256).slice(0, 8) + '…' : '');
       updateBar('recv-bar', 0);
       if (saveDirHandle) {
         const ok = await openDiskWriter(recvState);
         if (!ok) {
-          $('recv-label').textContent = 'フォルダへ書き込めないため、自動ダウンロードで受け取ります: ' + msg.name + (recvState.diskError ? '（理由: ' + (recvState.diskError.message || recvState.diskError) + '）' : '');
+          $('recv-label').textContent = 'フォルダへ書き込めないため、自動ダウンロードで受け取ります: ' + meta.name + (recvState.diskError ? '（理由: ' + (recvState.diskError.message || recvState.diskError) + '）' : '');
         }
+      }
+      if (recvState.mode === 'memory' && meta.size > MEMORY_RECEIVE_MAX_BYTES) {
+        await abortReceive(recvState, 'ファイルが大きすぎてこの端末のメモリでは受け取れません（' + formatBytes(meta.size) + '、上限 ' + formatBytes(MEMORY_RECEIVE_MAX_BYTES) + '）。WindowsのChrome / Edgeで保存先フォルダを選んで受け取ってください');
       }
     } else if (msg.t === 'ack') {
       resolveAck(msg);
@@ -959,7 +1020,12 @@ async function handleDCMessage(data) {
   }
   if (!recvState) return;
   const state = recvState;
+  if (state.mode === 'failed') return;
   const chunk = new Uint8Array(data);
+  if (state.received + chunk.length > state.meta.size) {
+    await abortReceive(state, '相手が申告サイズ（' + formatBytes(state.meta.size) + '）を超えるデータを送ってきたため、受信を中断しました');
+    return;
+  }
   state.received += chunk.length;
   const pct = state.meta.size ? Math.min(100, state.received / state.meta.size * 100) : 100;
   updateBar('recv-bar', pct);
@@ -1005,7 +1071,13 @@ async function recoverFromDiskError(state, err, failedChunk) {
     recovered = false;
   }
   state.writable = null;
-  if (recovered) {
+  if (recovered && state.received > MEMORY_RECEIVE_MAX_BYTES) {
+    state.mode = 'failed';
+    state.chunks = [];
+    state.failureReason = 'フォルダへの書き込みに失敗し、受け取り済みデータが大きすぎてメモリ方式にも切り替えられませんでした（上限 ' + formatBytes(MEMORY_RECEIVE_MAX_BYTES) + '）';
+    $('recv-label').textContent = '受信失敗: ' + state.meta.name;
+    setStatus('受信を中断しました: ' + state.failureReason, 'err');
+  } else if (recovered) {
     state.mode = 'memory';
     $('recv-label').textContent = 'フォルダへの書き込みでエラーが出たため、メモリ方式に切り替えました: ' + state.meta.name;
     setStatus('書き込みエラーのためメモリ方式に切り替えました（' + (err && err.message ? err.message : err) + '）', 'err');
@@ -1021,12 +1093,13 @@ function saveMemoryReceive(state, note) {
   const blob = new Blob([data], { type: meta.type || 'application/octet-stream' });
   const url = URL.createObjectURL(blob);
   const li = document.createElement('li');
+  const safeName = sanitizeFileName(meta.name);
   const a = document.createElement('a');
-  a.href = url; a.download = meta.name; a.textContent = meta.name + ' (' + formatBytes(meta.size) + ') を保存' + (note || '');
+  a.href = url; a.download = safeName; a.textContent = meta.name + ' (' + formatBytes(meta.size) + ') を保存' + (note || '');
   li.appendChild(a);
   $('recv-list').appendChild(li);
   const auto = document.createElement('a');
-  auto.href = url; auto.download = meta.name;
+  auto.href = url; auto.download = safeName;
   document.body.appendChild(auto); auto.click(); auto.remove();
   $('recv-label').textContent = '受信完了: ' + meta.name + (note || '') + '（ダウンロードが始まらない場合は、上の一覧のリンクを押してください）';
 }
