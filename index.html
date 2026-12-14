@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="shun-version" content="2026-12-14-share-flow1">
+<meta name="shun-version" content="2026-12-14-speed1">
 <title>シュン転送 — 端末同士でAirDrop風にファイルを送る</title>
 <style>
   * { box-sizing: border-box; }
@@ -326,7 +326,7 @@ function progressSuffix(doneBytes, totalBytes, startedAt) {
   return sp ? '（' + sp + (eta ? '・' + eta : '') + '）' : '';
 }
 /* --- Save-to-folder (File System Access API) helpers --- */
-const APP_VERSION = '2026-12-14 共有フロー版';
+const APP_VERSION = '2026-12-14 速度改善版';
 const MEMORY_MODE_WARN_BYTES = 200 * 1024 * 1024;
 function isIOSDevice() {
   return typeof navigator !== 'undefined' && /iPhone|iPad|iPod/.test(navigator.userAgent || '');
@@ -966,9 +966,65 @@ function mqttParsePackets(bytes) {
   }
   return { packets, rest: bytes.subarray(off) };
 }
+
+/* --- Transfer speed helpers (pure) ---
+   Chunk size follows the negotiated SCTP limit (pc.sctp.maxMessageSize),
+   which already reflects the peer's limit, so an older receiver is never
+   sent a message larger than it announced. Unknown limit -> 64KB (the
+   long-standing safe size). Cap at 256KB: bigger messages gain little and
+   only add head-of-line delay. A limit below 16KB is honoured as-is. */
+const CHUNK_MIN_BYTES = 16384;
+const CHUNK_MAX_BYTES = 262144;
+const CHUNK_FALLBACK_BYTES = 65536;
+const SEND_READ_BLOCK_BYTES = 2 * 1024 * 1024;
+const DRAIN_HIGH_BYTES = 4 * 1024 * 1024;
+const DRAIN_LOW_BYTES = 1024 * 1024;
+function pickChunkSize(maxMessageSize) {
+  if (maxMessageSize === Infinity) return CHUNK_MAX_BYTES;
+  if (typeof maxMessageSize !== 'number' || !Number.isFinite(maxMessageSize) || maxMessageSize <= 0) {
+    return CHUNK_FALLBACK_BYTES;
+  }
+  return Math.min(CHUNK_MAX_BYTES, Math.max(1, Math.floor(maxMessageSize)));
+}
+/* Connection path: 'relay' if either selected candidate is a TURN relay,
+   'direct' only when both candidate types are known and neither is relay,
+   otherwise 'unknown' (show nothing rather than guess). */
+function connPathKind(localType, remoteType) {
+  if (localType === 'relay' || remoteType === 'relay') return 'relay';
+  if (localType && remoteType) return 'direct';
+  return 'unknown';
+}
+function connPathLabel(kind) {
+  if (kind === 'relay') return '接続: 中継（遅くなる場合があります）';
+  if (kind === 'direct') return '接続: 直接';
+  return '';
+}
+/* Accepts an RTCStatsReport (Map-like: forEach + get) or a plain array /
+   Map of report objects, so it can be unit-tested with plain data. */
+function connPathKindFromStats(stats) {
+  if (!stats) return 'unknown';
+  const reports = [];
+  try {
+    if (typeof stats.forEach === 'function') stats.forEach(r => reports.push(r));
+    else if (Array.isArray(stats)) reports.push(...stats);
+  } catch (e) { return 'unknown'; }
+  const byId = id => {
+    if (!id) return null;
+    try { if (typeof stats.get === 'function') return stats.get(id) || null; } catch (e) {}
+    return reports.find(r => r && r.id === id) || null;
+  };
+  let pair = null;
+  const transport = reports.find(r => r && r.type === 'transport' && r.selectedCandidatePairId);
+  if (transport) pair = byId(transport.selectedCandidatePairId);
+  if (!pair) pair = reports.find(r => r && r.type === 'candidate-pair' && r.state === 'succeeded' && (r.nominated || r.selected)) || null;
+  if (!pair) pair = reports.find(r => r && r.type === 'candidate-pair' && r.state === 'succeeded') || null;
+  if (!pair) return 'unknown';
+  const local = byId(pair.localCandidateId);
+  const remote = byId(pair.remoteCandidateId);
+  return connPathKind(local && local.candidateType, remote && remote.candidateType);
+}
 /*PURE-END*/
 
-const CHUNK_SIZE = 16384;
 
 /* ---- SHA-256 (incremental, pure JS) ---- */
 const SHA256_K = new Int32Array([
@@ -1444,21 +1500,15 @@ function newPC() {
 }
 async function showConnType() {
   if (connTypeShown || !pc) return;
+  const myPc = pc;
   for (let i = 0; i < 6; i++) {
+    if (pc !== myPc) return; // a newer attempt owns the display now
     try {
-      const stats = await pc.getStats();
-      let pair = null;
-      stats.forEach(r => { if (r.type === 'candidate-pair' && r.state === 'succeeded' && (r.nominated || r.selected)) pair = r; });
-      if (!pair) stats.forEach(r => { if (r.type === 'candidate-pair' && r.state === 'succeeded') pair = r; });
-      if (pair) {
-        const local = stats.get(pair.localCandidateId);
-        const remote = stats.get(pair.remoteCandidateId);
-        const relay = (local && local.candidateType === 'relay') || (remote && remote.candidateType === 'relay');
+      const kind = connPathKindFromStats(await myPc.getStats());
+      if (kind !== 'unknown') {
         const el = $('conn-type');
         el.style.display = 'block';
-        el.textContent = relay
-          ? '接続方式: 中継経由。通信は暗号化され、中継サーバーは中身を読めません。大きなファイルは時間がかかる場合があります'
-          : '接続方式: 直接接続';
+        el.textContent = connPathLabel(kind);
         connTypeShown = true;
         return;
       }
@@ -1500,7 +1550,7 @@ function abortRecvOnClose() {
 function setupDC(channel) {
   dc = channel;
   dc.binaryType = 'arraybuffer';
-  dc.bufferedAmountLowThreshold = 262144;
+  dc.bufferedAmountLowThreshold = DRAIN_LOW_BYTES;
   dc.onopen = () => {
     if (dc !== channel) return; // stale channel from an earlier attempt
     pairedOnce = true;
@@ -1963,13 +2013,44 @@ async function finalizeReceive(state) {
   releaseWakeLock();
   try { dc.send(JSON.stringify({ t: 'ack', id: meta.id, ok: ackOk, received: state.received, reason: ackReason, hashOk: hashOk, sha256: receivedHash || '' })); } catch (e) {}
 }
-function updateBar(id, pct) { $(id).style.width = pct.toFixed(1) + '%'; }
+/* Progress bars: at most one DOM write per 250ms per bar (0% and 100%
+   always go through, so start/finish are never swallowed). */
+const barLastAt = {};
+function updateBar(id, pct) {
+  const now = Date.now();
+  if (pct > 0 && pct < 100 && barLastAt[id] && now - barLastAt[id] < 250) return;
+  barLastAt[id] = now;
+  $(id).style.width = pct.toFixed(1) + '%';
+}
+/* Backpressure: only wait once 4MB is queued, resume at the 1MB low
+   watermark via bufferedamountlow (no 40ms polling on the hot path).
+   A 250ms check runs as insurance in case the event never fires
+   (or the channel has no addEventListener), and close resolves too. */
 function waitDrain() {
   return new Promise(resolve => {
-    if (!dc || dc.bufferedAmount < 1048576) return resolve();
-    const iv = setInterval(() => {
-      if (!dc || dc.readyState !== 'open' || dc.bufferedAmount < 262144) { clearInterval(iv); resolve(); }
-    }, 40);
+    const ch = dc;
+    if (!ch || ch.readyState !== 'open' || ch.bufferedAmount < DRAIN_HIGH_BYTES) return resolve();
+    try { ch.bufferedAmountLowThreshold = DRAIN_LOW_BYTES; } catch (e) {}
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearInterval(iv);
+      if (ch.removeEventListener) {
+        try { ch.removeEventListener('bufferedamountlow', check); } catch (e) {}
+        try { ch.removeEventListener('close', finish); } catch (e) {}
+      }
+      resolve();
+    };
+    const check = () => {
+      if (!dc || dc !== ch || ch.readyState !== 'open' || ch.bufferedAmount <= DRAIN_LOW_BYTES) finish();
+    };
+    const iv = setInterval(check, 250);
+    if (ch.addEventListener) {
+      try { ch.addEventListener('bufferedamountlow', check); } catch (e) {}
+      try { ch.addEventListener('close', finish); } catch (e) {}
+    }
+    check();
   });
 }
 /* ---- Drag & drop sending + staged queue ---- */
@@ -2113,19 +2194,35 @@ async function sendFiles(files) {
     let lastLabelAt = 0;
     updateBar('send-bar', 0);
     $('send-label').textContent = '送信中: ' + file.name + (sha256 ? '（照合コード ' + sha256.slice(0, 8) + '…）' : '') + '（転送中は画面を閉じないでください）';
+    /* Read in 2MB blocks and split into SCTP-sized chunks; the next
+       block is read while the current one is being sent, so file reads
+       no longer serialise with dc.send one small chunk at a time.
+       Wire format is unchanged: meta -> binary chunks -> done -> ack. */
+    const chunkSize = pickChunkSize(pc && pc.sctp ? pc.sctp.maxMessageSize : undefined);
     if (file.size === 0) dc.send(new Uint8Array(0));
-    for (let off = 0; off < file.size; off += CHUNK_SIZE) {
-      await waitDrain();
-      if (dc.readyState !== 'open') { setStatus('送信中に接続が切れました', 'err'); releaseWakeLock(); $('send-btn').disabled = false; return; }
-      const chunk = new Uint8Array(await file.slice(off, Math.min(file.size, off + CHUNK_SIZE)).arrayBuffer());
-      dc.send(chunk);
-      sent += chunk.length;
-      updateBar('send-bar', file.size ? sent / file.size * 100 : 100);
-      if (Date.now() - lastLabelAt > 250 || sent >= file.size) {
-        lastLabelAt = Date.now();
-        $('send-label').textContent = '送信中: ' + file.name + ' ' + formatBytes(sent) + ' / ' + formatBytes(file.size) + progressSuffix(sent, file.size, startedAt);
+    const readBlock = off => file.slice(off, Math.min(file.size, off + SEND_READ_BLOCK_BYTES)).arrayBuffer()
+      .then(buf => new Uint8Array(buf));
+    let nextBlock = file.size > 0 ? readBlock(0) : null;
+    if (nextBlock) nextBlock.catch(() => {}); // real error still surfaces at await below
+    for (let blockOff = 0; blockOff < file.size; blockOff += SEND_READ_BLOCK_BYTES) {
+      const block = await nextBlock;
+      const nextOff = blockOff + SEND_READ_BLOCK_BYTES;
+      nextBlock = nextOff < file.size ? readBlock(nextOff) : null;
+      if (nextBlock) nextBlock.catch(() => {});
+      for (let off = 0; off < block.length; off += chunkSize) {
+        await waitDrain();
+        if (!dc || dc.readyState !== 'open') { setStatus('送信中に接続が切れました', 'err'); releaseWakeLock(); $('send-btn').disabled = false; return; }
+        const chunk = block.subarray(off, Math.min(block.length, off + chunkSize));
+        dc.send(chunk);
+        sent += chunk.length;
+        updateBar('send-bar', file.size ? sent / file.size * 100 : 100);
+        if (Date.now() - lastLabelAt > 250 || sent >= file.size) {
+          lastLabelAt = Date.now();
+          $('send-label').textContent = '送信中: ' + file.name + ' ' + formatBytes(sent) + ' / ' + formatBytes(file.size) + progressSuffix(sent, file.size, startedAt);
+        }
       }
     }
+    updateBar('send-bar', 100);
     const ackPromise = waitAck(id, 180000);
     dc.send(JSON.stringify({ t: 'done', id }));
     $('send-label').textContent = '受信側の保存と中身の照合を確認しています: ' + file.name;
