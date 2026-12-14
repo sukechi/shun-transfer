@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="shun-version" content="2026-12-12-room-lock1">
+<meta name="shun-version" content="2026-12-14-pc-pairing2-auth">
 <title>シュン転送 — 端末同士でAirDrop風にファイルを送る</title>
 <style>
   * { box-sizing: border-box; }
@@ -50,6 +50,11 @@
   #drop-overlay-text { font-size: 24px; font-weight: 700; margin: 0; line-height: 1.5; }
   #drop-overlay-sub { font-size: 14px; color: #9fb0c3; margin: 8px 0 0; }
   .drop-hint { border: 1px dashed #2c415e; border-radius: 10px; padding: 10px 12px; margin-top: 10px; }
+  .saved-pc { display: flex; align-items: center; gap: 8px; }
+  .saved-pc .pc-main { flex: 1; text-align: left; }
+  .saved-pc .pc-forget { padding: 10px 12px; font-size: 14px; }
+  .online-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: #5b6b82; margin-right: 8px; }
+  .online-dot.on { background: #2ea86a; }
 </style>
 </head>
 <body>
@@ -59,6 +64,16 @@
   <div class="privacy">写真・動画は圧縮せず、そのまま送ります。受け取る側で中身が変わっていないか照合し、一致したら「中身そのまま（一致確認済み）」と表示します。通信は暗号化され、中継サーバーも中身を読めません。</div>
   <div id="status" class="status">どちらですか？</div>
   <div id="conn-type" class="conn-type" style="display:none"></div>
+
+  <div class="card" id="pair-card" style="display:none">
+    <h2 id="pair-title">このPCを覚えますか？</h2>
+    <p class="note" id="pair-note"></p>
+    <div class="room-code" id="pair-code" style="display:none"></div>
+    <div class="row">
+      <button id="btn-pair-remember">このPCを覚える（次回QRなし）</button>
+      <button id="btn-pair-forget" class="ghost" style="display:none">解除する</button>
+    </div>
+  </div>
 
   <div id="scan-wrap" class="card" style="display:none">
     <h2>QRを読み取っています</h2>
@@ -72,6 +87,14 @@
       <button id="btn-recv-mode">受け取る</button>
     </div>
     <p class="note" style="margin-top:14px">受け取る側が「受け取る」を押すとQRが出ます。送る側はQRを読むか部屋コードを入力します。別々のネットワークでもつながります。パソコンではドラッグ＆ドロップでも送れます。</p>
+    <div class="card" id="saved-card" style="display:none;margin-top:14px">
+      <h2>覚えているPC</h2>
+      <ul class="files" id="saved-list"></ul>
+      <p class="note">タップでQRなし接続。PCへ送る／PCから受け取る、どちらもできます。受け取るにはこの画面を開いておいてください（閉じている間は受け取れません）。</p>
+      <p class="note">Safariとホーム画面に追加した版では保存が別々です。覚えさせた方で開いてください。</p>
+      <p class="note">覚えられるPCは8台までです。解除は接続中なら相手にも伝わりますが、オフラインで解除した場合は相手側の記録は相手で解除してください。</p>
+      <div class="row"><button id="btn-saved-refresh" class="ghost">オンライン確認</button></div>
+    </div>
   </section>
 
   <section id="panel-send" style="display:none">
@@ -104,6 +127,10 @@
         <p class="note" id="send-label"></p>
       </div>
       <ul class="files" id="send-list"></ul>
+    </div>
+    <div class="card" id="saved-recv-card" style="display:none">
+      <h2>PCから受け取る</h2>
+      <div id="saved-recv-slot"></div>
     </div>
     <div class="card" id="legacy-send" style="display:none">
       <div class="step">旧方式</div>
@@ -289,7 +316,7 @@ function progressSuffix(doneBytes, totalBytes, startedAt) {
   return sp ? '（' + sp + (eta ? '・' + eta : '') + '）' : '';
 }
 /* --- Save-to-folder (File System Access API) helpers --- */
-const APP_VERSION = '2026-12-12 説明文短縮版';
+const APP_VERSION = '2026-12-14 PC記憶・本人確認版';
 const MEMORY_MODE_WARN_BYTES = 200 * 1024 * 1024;
 function isIOSDevice() {
   return typeof navigator !== 'undefined' && /iPhone|iPad|iPod/.test(navigator.userAgent || '');
@@ -1039,6 +1066,235 @@ function sha256OfChunks(chunks) {
   for (const c of chunks) hasher.update(c);
   return hasher.digestHex();
 }
+
+/* ---- Remembered PC pairing (iPhone <-> Windows resident app) ----
+   First contact is the usual one-time QR room. Inside that encrypted data
+   channel this device asks to be remembered; the PC user must approve
+   (verification code on both screens). Only then does the PC hand over a
+   long secret on the data channel (never in a URL/QR). Records live in
+   localStorage; reconnects use secret-derived pair topics + peer-id check,
+   same as the resident app's PC<->PC pairing. A room code alone can never
+   create a remembered pairing. Note: Safari and the home-screen version
+   have separate localStorage. */
+function randomHex(bytes) {
+  const a = new Uint8Array(bytes);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) crypto.getRandomValues(a);
+  else a.forEach((_, i) => a[i] = Math.floor(Math.random() * 256));
+  return Array.from(a, b => b.toString(16).padStart(2, '0')).join('');
+}
+function sha256HexOfString(str) {
+  const h = createSha256();
+  h.update(new TextEncoder().encode(str));
+  return h.digestHex();
+}
+function pairIdFromSecret(secret) {
+  return sha256HexOfString('shun-pair:' + secret).slice(0, 32);
+}
+function pairTopics(pairId) {
+  return {
+    presence: 'shun-pair/' + pairId + '/presence',
+    offer: 'shun-pair/' + pairId + '/offer',
+    answer: 'shun-pair/' + pairId + '/answer',
+    iceOfferer: 'shun-pair/' + pairId + '/ice-offerer',
+    iceAnswerer: 'shun-pair/' + pairId + '/ice-answerer',
+    ctrl: 'shun-pair/' + pairId + '/ctrl'
+  };
+}
+function isOfferer(myDeviceId, peerDeviceId) {
+  return String(myDeviceId) < String(peerDeviceId);
+}
+function parseFingerprint(sdp) {
+  const m = String(sdp || '').match(/a=fingerprint:sha-256\s+([0-9A-Fa-f:]+)/);
+  return m ? m[1].replace(/:/g, '').toUpperCase() : '';
+}
+function verificationCode(localSdp, remoteSdp) {
+  const a = parseFingerprint(localSdp);
+  const b = parseFingerprint(remoteSdp);
+  if (!a || !b) return '';
+  const pair = [a, b].sort().join(':');
+  const hex = sha256HexOfString('shun-verify:' + pair);
+  return String(parseInt(hex.slice(0, 8), 16) % 1000000).padStart(6, '0');
+}
+const PAIRING_MAX_RECORDS = 8;
+function isValidPeerId(id) {
+  return typeof id === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(id);
+}
+function sanitizePairingRecord(rec) {
+  if (!rec || typeof rec !== 'object') return null;
+  if (!isValidPeerId(rec.peerId)) return null;
+  if (typeof rec.secret !== 'string' || !/^[0-9a-f]{64}$/.test(rec.secret)) return null;
+  const pairId = pairIdFromSecret(rec.secret);
+  if (rec.pairId !== pairId) return null;
+  const peerName = String(rec.peerName || '').trim().slice(0, 64) || '相手';
+  return { peerId: rec.peerId, peerName, secret: rec.secret, pairId };
+}
+function sanitizePairingList(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const rec of list) {
+    const clean = sanitizePairingRecord(rec);
+    if (clean && !out.some(r => r.peerId === clean.peerId)) out.push(clean);
+    if (out.length >= PAIRING_MAX_RECORDS) break;
+  }
+  return out;
+}
+/* A NEW peer beyond the cap is refused (reason 'full') instead of
+   silently evicting the oldest record; tell the user to unpair first.
+   Replacing an already-remembered peer always works. */
+function tryUpsertPairing(list, rec) {
+  const clean = sanitizePairingRecord(rec);
+  const base = sanitizePairingList(list);
+  if (!clean) return { ok: false, reason: 'invalid', list: base };
+  const exists = base.some(r => r.peerId === clean.peerId);
+  if (!exists && base.length >= PAIRING_MAX_RECORDS) return { ok: false, reason: 'full', list: base };
+  return { ok: true, reason: exists ? 'replaced' : 'added', list: base.filter(r => r.peerId !== clean.peerId).concat([clean]) };
+}
+function upsertPairing(list, rec) {
+  return tryUpsertPairing(list, rec).list;
+}
+function pairingListFull(list, peerId) {
+  const base = sanitizePairingList(list);
+  return base.length >= PAIRING_MAX_RECORDS && !base.some(r => r.peerId === peerId);
+}
+function removePairing(list, peerId) {
+  return sanitizePairingList(list).filter(r => r.peerId !== peerId);
+}
+function findPairing(list, peerId) {
+  return sanitizePairingList(list).find(r => r.peerId === peerId) || null;
+}
+function savedLinkHelloOk(record, helloDeviceId) {
+  return !!record && isValidPeerId(helloDeviceId) && record.peerId === helloDeviceId;
+}
+/* Only store a pairing record this device actually asked for, and only
+   when it names the exact PC whose native-hello is on screen
+   (displayedPeerId). A record for any other device id is ignored. */
+function shouldAcceptIphonePairRecord(requested, rec, displayedPeerId) {
+  const clean = sanitizePairingRecord(rec);
+  return !!requested && !!clean && isValidPeerId(displayedPeerId) && clean.peerId === displayedPeerId;
+}
+
+/* ---- Saved-link authentication (secret possession proof) ----
+   deviceId, pair topics and offer/answer travel in cleartext on public
+   MQTT and deviceId is published in presence, so an id check alone
+   proves nothing. Presence, offer/answer and the data-channel hello
+   (challenge-response, both directions) all carry an HMAC-SHA256 keyed
+   by the pairing secret, bound to both deviceIds and the DTLS
+   fingerprint(s); the hello proof also binds a fresh random challenge.
+   Transfers stay held until the peer's hello proof verifies. Mirrors
+   the resident app's protocol.js exactly. */
+const AUTH_PRESENCE_WINDOW_MS = 120000;
+const AUTH_TIMEOUT_MS = 10000;
+function hexToBytes(hex) {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+  return out;
+}
+function sha256Bytes(data) {
+  const h = createSha256();
+  h.update(data);
+  return hexToBytes(h.digestHex());
+}
+function hmacSha256Hex(secret, message) {
+  if (typeof secret !== 'string' || !/^[0-9a-f]{64}$/.test(secret)) return '';
+  let key = hexToBytes(secret);
+  if (key.length > 64) key = sha256Bytes(key);
+  const ipad = new Uint8Array(64);
+  const opad = new Uint8Array(64);
+  for (let i = 0; i < 64; i++) {
+    const b = i < key.length ? key[i] : 0;
+    ipad[i] = b ^ 0x36;
+    opad[i] = b ^ 0x5c;
+  }
+  const msg = new TextEncoder().encode(String(message));
+  const inner = new Uint8Array(64 + msg.length);
+  inner.set(ipad, 0); inner.set(msg, 64);
+  const innerHash = sha256Bytes(inner);
+  const outer = new Uint8Array(64 + innerHash.length);
+  outer.set(opad, 0); outer.set(innerHash, 64);
+  return bytesToHex(sha256Bytes(outer));
+}
+function authProof(secret, parts) {
+  return hmacSha256Hex(secret, ['shun-auth-v1'].concat(parts.map(x => String(x == null ? '' : x))).join('\n'));
+}
+function proofEquals(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+function fingerprintOf(sdpOrFp) {
+  const fp = parseFingerprint(sdpOrFp);
+  if (fp) return fp;
+  const raw = String(sdpOrFp || '').replace(/:/g, '').toUpperCase();
+  return /^[0-9A-F]{32,}$/.test(raw) ? raw : '';
+}
+function presenceProof(secret, deviceId, ts) {
+  return authProof(secret, ['presence', deviceId, ts]);
+}
+function presenceMessageOk(record, msg, now) {
+  if (!record || !msg || msg.deviceId !== record.peerId) return false;
+  if (typeof msg.ts !== 'number' || !isFinite(msg.ts)) return false;
+  if (Math.abs((typeof now === 'number' ? now : Date.now()) - msg.ts) > AUTH_PRESENCE_WINDOW_MS) return false;
+  return proofEquals(msg.auth, presenceProof(record.secret, msg.deviceId, msg.ts));
+}
+function signalAuth(secret, o) {
+  return authProof(secret, [o.kind, o.id, o.senderId, o.recipientId,
+    fingerprintOf(o.senderSdp), fingerprintOf(o.recipientSdp)]);
+}
+function signalAuthOk(secret, o) {
+  if (!o || !fingerprintOf(o.senderSdp)) return false;
+  if (o.kind === 'answer' && !fingerprintOf(o.recipientSdp)) return false;
+  return proofEquals(o.auth, signalAuth(secret, o));
+}
+function isValidChallenge(c) {
+  return typeof c === 'string' && /^[0-9a-f]{32,64}$/.test(c);
+}
+function helloAuth(secret, o) {
+  return authProof(secret, ['hello', o.senderId, o.recipientId,
+    fingerprintOf(o.senderSdp), fingerprintOf(o.recipientSdp), o.challenge]);
+}
+function helloAuthOk(secret, o) {
+  if (!o || !isValidChallenge(o.challenge)) return false;
+  if (!fingerprintOf(o.senderSdp) || !fingerprintOf(o.recipientSdp)) return false;
+  return proofEquals(o.proof, helloAuth(secret, o));
+}
+/* Unpair is only honoured on the authenticated saved link for that
+   exact peer; a room link can never delete a pairing. */
+function unpairMessageOk(o) {
+  return !!o && o.authenticated === true &&
+    (o.linkKind === 'iphone' || o.linkKind === 'saved') &&
+    isValidPeerId(o.entryPeerId) && o.msgDeviceId === o.entryPeerId;
+}
+const SAVED_PCS_KEY = 'shun-saved-pcs';
+const DEVICE_ID_KEY = 'shun-device-id';
+function storageGet(key) {
+  try { return typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null; } catch (e) { return null; }
+}
+function storageSet(key, value) {
+  try { if (typeof localStorage !== 'undefined') localStorage.setItem(key, value); } catch (e) {}
+}
+function myDeviceId() {
+  let id = storageGet(DEVICE_ID_KEY);
+  if (!isValidPeerId(id)) {
+    id = randomHex(16);
+    storageSet(DEVICE_ID_KEY, id);
+  }
+  return id;
+}
+function myDeviceName() {
+  const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
+  if (/iPad/.test(ua)) return 'iPad';
+  if (/iPhone|iPod/.test(ua)) return 'iPhone';
+  return 'ブラウザ';
+}
+function loadSavedPcs() {
+  try { return sanitizePairingList(JSON.parse(storageGet(SAVED_PCS_KEY) || '[]')); }
+  catch (e) { return []; }
+}
+function saveSavedPcs(list) {
+  storageSet(SAVED_PCS_KEY, JSON.stringify(sanitizePairingList(list)));
+}
+
 const ICE_CONFIG = {
   iceServers: [
     { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
@@ -1076,6 +1332,14 @@ let brokerIndex = -1, offerCode = null, answeredOffer = false, joinTimer = null,
 const pendingAcks = new Map();
 let wakeLock = null, transferActive = false;
 let stagedFiles = [];
+let savedMode = null; // remembered-PC record while connected QR-less
+let savedAuthenticated = false; // peer proved the pairing secret (hello)
+let savedAuthChallenge = null; // fresh challenge we sent in our hello
+let savedAuthTimer = null;
+let savedConnecting = false; // broker attempts for a saved PC in progress
+let nativePeer = null; // {deviceId, name} from the resident app's hello (pinned per connection)
+let pairRequestPending = false;
+let savedOnline = {}; // peerId -> true/false/undefined(unknown)
 let sendingNow = false;
 let dragDepth = 0;
 function waitAck(id, timeoutMs) {
@@ -1170,12 +1434,65 @@ async function showConnType() {
     await new Promise(r => setTimeout(r, 800));
   }
 }
+/* Transfers on a saved link are held until the peer's hello proof
+   verifies. Room links have no secret and keep existing behaviour. */
+function savedTransferReady() { return !savedMode || savedAuthenticated; }
+function clearSavedAuthTimer() {
+  if (savedAuthTimer) { clearTimeout(savedAuthTimer); savedAuthTimer = null; }
+}
+/* Link closed mid-receive: abort the writer and drop the state, on saved
+   links exactly as on room links. recvState is nulled immediately so a
+   late chunk/done can never finalize a partial file; the writer abort
+   itself is chained after any in-flight chunk handling. */
+function abortRecvOnClose() {
+  if (!recvState) return;
+  const state = recvState;
+  recvState = null;
+  const w = state.writable || null;
+  const opfs = state.opfs || null;
+  state.writable = null;
+  state.opfs = null;
+  state.chunks = [];
+  if (state.mode !== 'failed') {
+    state.mode = 'failed';
+    state.failureReason = '接続が切れたため受信を中断しました';
+    $('recv-label').textContent = '接続が切れたため受信を中断しました: ' + state.meta.name;
+  }
+  if (w || opfs) {
+    recvChain = recvChain.then(async () => {
+      if (w) { try { await w.abort(); } catch (e) {} }
+      if (opfs) { try { await opfs.writer.abort(); } catch (e) {} await removeOpfsEntry(opfs.name); }
+    });
+  }
+}
 function setupDC(channel) {
   dc = channel;
   dc.binaryType = 'arraybuffer';
   dc.bufferedAmountLowThreshold = 262144;
   dc.onopen = () => {
+    if (dc !== channel) return; // stale channel from an earlier attempt
     pairedOnce = true;
+    if (savedMode) {
+      // QR-less reconnect: signaling is done, close MQTT, then run the
+      // hello challenge-response. Send/receive stay disabled until the
+      // PC proves it holds the pairing secret.
+      if (mqtt) { try { mqtt.close(); } catch (e) {} mqtt = null; }
+      savedAuthenticated = false;
+      savedAuthChallenge = randomHex(16);
+      try { dc.send(JSON.stringify({ t: 'iphone-hello', deviceId: myDeviceId(), name: myDeviceName(), challenge: savedAuthChallenge })); } catch (e) {}
+      setStatus(savedMode.peerName + ' と接続しました。本人確認が終わるまで送受信は待ちます', '');
+      $('send-step3').style.display = 'block'; $('file-input').disabled = true; $('send-btn').disabled = true;
+      updateStagedUI();
+      clearSavedAuthTimer();
+      savedAuthTimer = setTimeout(() => {
+        if (savedMode && !savedAuthenticated && dc === channel) {
+          setStatus('PCの本人確認が終わらないため切断しました（古い版か、別の端末の可能性があります）', 'err');
+          try { channel.close(); } catch (e) {}
+          try { if (pc) pc.close(); } catch (e) {}
+        }
+      }, AUTH_TIMEOUT_MS);
+      return;
+    }
     lockRoom(); // 接続成立で部屋をロックする（他の人はもう入れない）
     setStatus('接続できました。シュンと送れます', 'ok');
     showConnType();
@@ -1183,6 +1500,32 @@ function setupDC(channel) {
     if (role === 'recv') { $('recv-wait').textContent = '接続できました（部屋はロック済み）。ファイルが届くのを待っています…'; }
   };
   dc.onclose = () => {
+    if (dc !== channel) return; // stale channel: a newer attempt owns the state
+    clearSavedAuthTimer();
+    savedAuthenticated = false;
+    savedAuthChallenge = null;
+    if (savedMode) {
+      const name = savedMode.peerName;
+      pairedOnce = false;
+      pairRequestPending = false;
+      $('file-input').disabled = true;
+      $('send-btn').disabled = true;
+      updateStagedUI();
+      for (const id of Array.from(pendingAcks.keys())) resolveAck({ id, ok: false, reason: '接続が切れました' });
+      releaseWakeLock();
+      abortRecvOnClose();
+      if (savedConnecting) {
+        // A broker attempt is still running: keep savedMode so the next
+        // broker's channel is still treated as the saved link.
+        return;
+      }
+      savedMode = null;
+      nativePeer = null;
+      restoreRecvNodes();
+      const card = $('saved-recv-card'); if (card) card.style.display = 'none';
+      setStatus(name + ' との接続が終了しました。再接続は「最初に戻る」→覚えているPCから', '');
+      return;
+    }
     setStatus('接続が終了しました', '');
     if (pairedOnce) {
       // 切断後も部屋コードは再利用しない（ロック維持）。新しい部屋を明示的に作ってもらう
@@ -1200,21 +1543,9 @@ function setupDC(channel) {
     updateStagedUI();
     for (const id of Array.from(pendingAcks.keys())) resolveAck({ id, ok: false, reason: '接続が切れました' });
     releaseWakeLock();
-    if (recvState && ((recvState.mode === 'disk' && recvState.writable) || (recvState.mode === 'opfs' && recvState.opfs))) {
-      const w = recvState.writable;
-      const opfs = recvState.opfs;
-      recvState.writable = null;
-      recvState.opfs = null;
-      recvState.mode = 'failed';
-      recvState.failureReason = '接続が切れたため受信を中断しました';
-      $('recv-label').textContent = '接続が切れたため受信を中断しました: ' + recvState.meta.name;
-      recvChain = recvChain.then(async () => {
-        if (w) { try { await w.abort(); } catch (e) {} }
-        if (opfs) { try { await opfs.writer.abort(); } catch (e) {} await removeOpfsEntry(opfs.name); }
-      });
-    }
+    abortRecvOnClose();
   };
-  dc.onmessage = onDCMessage;
+  dc.onmessage = ev => { if (dc === channel) onDCMessage(ev); };
 }
 function onDCMessage(ev) {
   const data = ev.data;
@@ -1227,6 +1558,11 @@ async function handleDCMessage(data) {
     let msg;
     try { msg = JSON.parse(data); } catch (e) { return; }
     if (msg.t === 'meta') {
+      if (!savedTransferReady()) {
+        if (msg.id && dc) { try { dc.send(JSON.stringify({ t: 'ack', id: msg.id, ok: false, reason: '本人確認が終わっていないため受け取れません' })); } catch (e) {} }
+        setStatus('本人確認前の相手からのファイルを受け取りませんでした', 'err');
+        return;
+      }
       const meta = validateMeta(msg);
       if (!meta) {
         setStatus('相手から届いたファイル情報が不正なため、受信を始めませんでした', 'err');
@@ -1262,15 +1598,122 @@ async function handleDCMessage(data) {
         $('recv-label').textContent += '（大きいファイルのため、途中で止まる可能性があります。止まった場合はWindowsで受け取ってください）';
       }
     } else if (msg.t === 'ack') {
-      resolveAck(msg);
+      if (savedTransferReady()) resolveAck(msg);
       return;
-    } else if (msg.t === 'done' && recvState && recvState.meta.id === msg.id) {
+    } else if (msg.t === 'saved-auth') {
+      if (!savedMode || savedAuthenticated) return;
+      const ok = msg.deviceId === savedMode.peerId && helloAuthOk(savedMode.secret, {
+        senderId: savedMode.peerId, recipientId: myDeviceId(),
+        senderSdp: pc && pc.remoteDescription && pc.remoteDescription.sdp,
+        recipientSdp: pc && pc.localDescription && pc.localDescription.sdp,
+        challenge: savedAuthChallenge, proof: msg.proof
+      });
+      if (!ok) {
+        setStatus('覚えているPCの本人確認に失敗したため、接続を切りました（証明なし／誤った証明）', 'err');
+        try { dc.close(); } catch (e) {}
+        try { pc.close(); } catch (e) {}
+        return;
+      }
+      savedAuthenticated = true;
+      clearSavedAuthTimer();
+      setStatus(savedMode.peerName + ' とQRなしで接続できました（本人確認済み）。送る／受け取る、どちらもできます', 'ok');
+      showConnType();
+      $('send-step3').style.display = 'block'; $('file-input').disabled = false; $('send-btn').disabled = false;
+      updateStagedUI(); guard(drainSendQueue)();
+      return;
+    } else if (msg.t === 'native-hello') {
+      // The Windows resident app identified itself.
+      if (savedMode) {
+        if (!savedLinkHelloOk(savedMode, msg.deviceId)) {
+          setStatus('覚えているPCと違う相手のため、接続を切りました', 'err');
+          try { dc.close(); } catch (e) {}
+          try { pc.close(); } catch (e) {}
+          return;
+        }
+        // Answer the PC's challenge with our secret proof.
+        if (isValidChallenge(msg.challenge)) {
+          const proof = helloAuth(savedMode.secret, {
+            senderId: myDeviceId(), recipientId: savedMode.peerId,
+            senderSdp: pc && pc.localDescription && pc.localDescription.sdp,
+            recipientSdp: pc && pc.remoteDescription && pc.remoteDescription.sdp,
+            challenge: msg.challenge
+          });
+          try { dc.send(JSON.stringify({ t: 'saved-auth', deviceId: myDeviceId(), proof })); } catch (e) {}
+        }
+        return;
+      }
+      // Pin the first hello of this connection: a later hello naming a
+      // different PC must not swap the peer shown on the pair card.
+      if (nativePeer && nativePeer.deviceId !== msg.deviceId) return;
+      if (!isValidPeerId(msg.deviceId)) return;
+      nativePeer = { deviceId: msg.deviceId, name: msg.name || 'PC' };
+      try { dc.send(JSON.stringify({ t: 'iphone-hello', deviceId: myDeviceId(), name: myDeviceName() })); } catch (e) {}
+      showPairCard();
+      return;
+    } else if (msg.t === 'iphone-pair') {
+      // Secret handed over the encrypted data channel after PC approval.
+      const record = sanitizePairingRecord({ peerId: msg.deviceId, peerName: msg.name, secret: msg.secret, pairId: msg.pairId });
+      if (!shouldAcceptIphonePairRecord(pairRequestPending, record, nativePeer && nativePeer.deviceId)) {
+        if (pairRequestPending) {
+          pairRequestPending = false;
+          setStatus('画面に表示中のPCと違う相手の登録情報のため、覚えていません', 'err');
+          showPairCard();
+        }
+        return;
+      }
+      pairRequestPending = false;
+      const upserted = tryUpsertPairing(loadSavedPcs(), record);
+      if (!upserted.ok) {
+        setStatus('覚えられるPCは' + PAIRING_MAX_RECORDS + '台までです。先に不要なPCを解除してください', 'err');
+        showPairCard();
+        return;
+      }
+      saveSavedPcs(upserted.list);
+      renderSavedList();
+      try { dc.send(JSON.stringify({ t: 'iphone-pair-saved', deviceId: myDeviceId() })); } catch (e) {}
+      showPairCard();
+      setStatus(record.peerName + ' を覚えました。次回からQRなしでつながります', 'ok');
+      return;
+    } else if (msg.t === 'iphone-pair-rejected') {
+      pairRequestPending = false;
+      showPairCard();
+      setStatus(msg.reason === 'full'
+        ? 'PC側で覚えられるiPhoneが上限（' + PAIRING_MAX_RECORDS + '台）に達しています。PC側で先に解除してください'
+        : 'PC側で承認されなかったため、覚えていません', 'err');
+      return;
+    } else if (msg.t === 'iphone-unpair') {
+      // Only on the authenticated saved link for that exact PC. A room
+      // link (anyone with the code) can never delete a pairing.
+      if (!unpairMessageOk({ linkKind: 'saved', authenticated: savedAuthenticated, entryPeerId: savedMode && savedMode.peerId, msgDeviceId: msg.deviceId })) return;
+      const peerId = savedMode.peerId;
+      saveSavedPcs(removePairing(loadSavedPcs(), peerId));
+      delete savedOnline[peerId];
+      renderSavedList();
+      // Close the current connection and forget the saved mode too.
+      savedMode = null;
+      savedAuthenticated = false;
+      savedAuthChallenge = null;
+      savedConnecting = false;
+      nativePeer = null;
+      clearSavedAuthTimer();
+      restoreRecvNodes();
+      const card = $('saved-recv-card'); if (card) card.style.display = 'none';
+      $('file-input').disabled = true;
+      $('send-btn').disabled = true;
+      const oldDc = dc, oldPc = pc;
+      dc = null; pc = null;
+      if (oldDc) { try { oldDc.onclose = null; oldDc.onmessage = null; oldDc.close(); } catch (e) {} }
+      if (oldPc) { try { oldPc.close(); } catch (e) {} }
+      setStatus('PC側で解除されたため、このPCの記憶を消して接続を切りました', '');
+      return;
+    } else if (msg.t === 'done' && savedTransferReady() && recvState && recvState.meta.id === msg.id) {
       const state = recvState;
       recvState = null;
       await finalizeReceive(state);
     }
     return;
   }
+  if (!savedTransferReady()) return; // binary before auth: dropped
   if (!recvState) return;
   const state = recvState;
   if (state.mode === 'failed') return;
@@ -1532,15 +1975,17 @@ function updateStagedUI() {
     list.appendChild(li);
   }
   const note = $('staged-note');
-  if (note) note.textContent = (dc && dc.readyState === 'open')
+  if (note) note.textContent = (dc && dc.readyState === 'open' && savedTransferReady())
     ? '順番に送ります。送信中でも追加で落とせます。'
-    : '接続できたら自動で送ります。先に接続してください。';
+    : (savedMode && !savedAuthenticated)
+      ? '本人確認が終わったら自動で送ります。'
+      : '接続できたら自動で送ります。先に接続してください。';
 }
 async function drainSendQueue() {
   if (sendingNow) return;
   sendingNow = true;
   try {
-    while (stagedFiles.length && dc && dc.readyState === 'open') {
+    while (stagedFiles.length && dc && dc.readyState === 'open' && savedTransferReady()) {
       const file = stagedFiles.shift();
       updateStagedUI();
       await sendFiles([file]);
@@ -1561,9 +2006,11 @@ function handleDroppedFiles(files, skippedFolders) {
   stagedFiles.push(...files);
   updateStagedUI();
   const folderNote = skippedFolders ? '（フォルダ' + skippedFolders + '件は除きました）' : '';
-  if (dc && dc.readyState === 'open') {
+  if (dc && dc.readyState === 'open' && savedTransferReady()) {
     setStatus(sendingNow ? '送信待ちに追加しました' + folderNote : '落としたファイルを送ります' + folderNote, 'ok');
     guard(drainSendQueue)();
+  } else if (savedMode && !savedAuthenticated) {
+    setStatus('ファイルを準備しました（' + stagedFiles.length + '件）。本人確認が終わったら自動で送ります' + folderNote, 'ok');
   } else {
     setStatus('ファイルを準備しました（' + stagedFiles.length + '件）。接続できたら自動で送ります' + folderNote, 'ok');
   }
@@ -1609,6 +2056,7 @@ function setupDragDrop() {
   });
 }
 async function sendFiles(files) {
+  if (!savedTransferReady()) { setStatus('本人確認が終わるまで送れません', 'err'); return; }
   if (!dc || dc.readyState !== 'open') { setStatus('まだ接続できていません', 'err'); return; }
   $('send-btn').disabled = true;
   await acquireWakeLock();
@@ -1747,6 +2195,16 @@ function lockRoom() {
 function resetRoomState() {
   stopRoomExpiry();
   stopJoinRetry();
+  savedMode = null;
+  savedAuthenticated = false;
+  savedAuthChallenge = null;
+  savedConnecting = false;
+  clearSavedAuthTimer();
+  restoreRecvNodes();
+  const savedCard = $('saved-recv-card'); if (savedCard) savedCard.style.display = 'none';
+  nativePeer = null;
+  pairRequestPending = false;
+  const pairCard = $('pair-card'); if (pairCard) pairCard.style.display = 'none';
   const oldPc = pc, oldDc = dc;
   pc = null; dc = null;
   roomClosed = false;
@@ -1861,8 +2319,11 @@ async function startReceive(folderPickPromise) {
 
 /* ---- Sender (room guest, answerer) ---- */
 function startSend(prefillRoom, pinnedBroker) {
+  if (!savedMode) { restoreRecvNodes(); const c = $('saved-recv-card'); if (c) c.style.display = 'none'; }
   role = 'send';
   showPanel('send');
+  $('send-join').style.display = 'block';
+  const savedRecv = $('saved-recv-card'); if (savedRecv) savedRecv.style.display = 'none';
   if (prefillRoom) {
     $('room-input').value = prefillRoom;
     joinRoom(prefillRoom, pinnedBroker);
@@ -1957,6 +2418,305 @@ async function joinRoom(code, pinnedBroker) {
   } else {
     setStatus('相手が見つかりません。部屋コードと、受け取る側が「受け取る」を押しているか確認して、もう一度試してください', 'err');
   }
+}
+
+/* ---- Remembered PC: pair card, saved list, presence probe, QR-less connect ---- */
+function showPairCard() {
+  const card = $('pair-card');
+  if (!card || !nativePeer) return;
+  const saved = findPairing(loadSavedPcs(), nativePeer.deviceId);
+  card.style.display = 'block';
+  if (saved) {
+    $('pair-title').textContent = saved.peerName + ' を覚えています';
+    $('pair-note').textContent = '次回からQRなしでつながります。';
+    $('pair-code').style.display = 'none';
+    $('btn-pair-remember').style.display = 'none';
+    $('btn-pair-forget').style.display = 'block';
+  } else if (pairRequestPending) {
+    $('pair-title').textContent = nativePeer.name + ' の承認待ちです';
+    $('pair-note').textContent = 'PCの画面と数字が同じか確認して、PC側で承認してください。';
+    const code = verificationCode(pc && pc.localDescription && pc.localDescription.sdp, pc && pc.remoteDescription && pc.remoteDescription.sdp);
+    $('pair-code').textContent = code || '------';
+    $('pair-code').style.display = 'block';
+    $('btn-pair-remember').style.display = 'none';
+    $('btn-pair-forget').style.display = 'none';
+  } else if (pairingListFull(loadSavedPcs(), nativePeer.deviceId)) {
+    $('pair-title').textContent = nativePeer.name + ' を覚えられません';
+    $('pair-note').textContent = '覚えられるPCは' + PAIRING_MAX_RECORDS + '台までです。先に不要なPCを解除してください。';
+    $('pair-code').style.display = 'none';
+    $('btn-pair-remember').style.display = 'block';
+    $('btn-pair-remember').disabled = true;
+    $('btn-pair-forget').style.display = 'none';
+  } else {
+    $('pair-title').textContent = nativePeer.name + ' を覚えますか？';
+    $('pair-note').textContent = '覚えると次回からQRなしで送受信できます。PC側の承認が必要です。';
+    $('pair-code').style.display = 'none';
+    $('btn-pair-remember').style.display = 'block';
+    $('btn-pair-remember').disabled = false;
+    $('btn-pair-forget').style.display = 'none';
+  }
+}
+function requestRememberPc() {
+  if (!nativePeer || !dc || dc.readyState !== 'open') return;
+  if (pairingListFull(loadSavedPcs(), nativePeer.deviceId)) {
+    setStatus('覚えられるPCは' + PAIRING_MAX_RECORDS + '台までです。先に不要なPCを解除してください', 'err');
+    showPairCard();
+    return;
+  }
+  pairRequestPending = true;
+  dc.send(JSON.stringify({ t: 'iphone-pair-request', deviceId: myDeviceId(), name: myDeviceName() }));
+  showPairCard();
+  setStatus('PC側で承認してください（数字が同じか確認）', '');
+}
+function forgetPc(peerId) {
+  const wasSavedConnected = !!(savedMode && savedMode.peerId === peerId);
+  // Unpair propagation only travels on the authenticated saved link.
+  if (dc && dc.readyState === 'open' && wasSavedConnected && savedAuthenticated) {
+    try { dc.send(JSON.stringify({ t: 'iphone-unpair', deviceId: myDeviceId() })); } catch (e) {}
+  }
+  saveSavedPcs(removePairing(loadSavedPcs(), peerId));
+  delete savedOnline[peerId];
+  renderSavedList();
+  if (wasSavedConnected) {
+    // Close the current connection and saved mode as well.
+    savedMode = null;
+    savedAuthenticated = false;
+    savedAuthChallenge = null;
+    savedConnecting = false;
+    nativePeer = null;
+    clearSavedAuthTimer();
+    restoreRecvNodes();
+    const card = $('saved-recv-card'); if (card) card.style.display = 'none';
+    $('file-input').disabled = true;
+    $('send-btn').disabled = true;
+    const oldDc = dc, oldPc = pc;
+    dc = null; pc = null;
+    if (oldDc) { try { oldDc.onclose = null; oldDc.onmessage = null; oldDc.close(); } catch (e) {} }
+    if (oldPc) { try { oldPc.close(); } catch (e) {} }
+    const pairCard = $('pair-card'); if (pairCard) pairCard.style.display = 'none';
+  } else if (nativePeer && nativePeer.deviceId === peerId) {
+    showPairCard();
+  }
+  setStatus('覚えているPCを解除しました。相手側の記録は相手で解除してください（接続中なら自動で伝わります）', '');
+}
+function renderSavedList() {
+  const card = $('saved-card');
+  const list = $('saved-list');
+  if (!card || !list) return;
+  const records = loadSavedPcs();
+  card.style.display = records.length ? 'block' : 'none';
+  list.innerHTML = '';
+  for (const record of records) {
+    const li = document.createElement('li');
+    li.className = 'saved-pc';
+    const main = document.createElement('button');
+    main.className = 'pc-main';
+    const dot = document.createElement('span');
+    dot.className = 'online-dot' + (savedOnline[record.peerId] ? ' on' : '');
+    main.appendChild(dot);
+    const label = document.createElement('span');
+    label.textContent = record.peerName + '（' + (savedOnline[record.peerId] === true ? 'オンライン' : savedOnline[record.peerId] === false ? 'オフライン' : '確認中') + '）';
+    main.appendChild(label);
+    main.addEventListener('click', () => guard(connectSavedPc)(record));
+    li.appendChild(main);
+    const forget = document.createElement('button');
+    forget.className = 'ghost pc-forget';
+    forget.textContent = '解除';
+    forget.addEventListener('click', () => forgetPc(record.peerId));
+    li.appendChild(forget);
+    list.appendChild(li);
+  }
+}
+/* Presence probe: listen only (never publish), so probing cannot trigger
+   the PC into offering to nobody. The PC beats presence every 5s. */
+async function probeSavedPc(record, waitMs) {
+  const topicsPair = pairTopics(record.pairId);
+  for (const brokerUrl of BROKERS) {
+    const client = new MqttClient();
+    try { await client.connect([brokerUrl]); } catch (e) { continue; }
+    const found = await new Promise(resolve => {
+      const to = setTimeout(() => resolve(false), waitMs || 6000);
+      client.subscribe([topicsPair.presence]);
+      client.onMessage((topic, payload) => {
+        if (topic !== topicsPair.presence) return;
+        try {
+          const m = JSON.parse(payload);
+          if (presenceMessageOk(record, m)) { clearTimeout(to); resolve(true); }
+        } catch (e) {}
+      });
+    });
+    try { client.close(); } catch (e) {}
+    // First reachable broker is where the resident app waits; if the PC is
+    // not heard there it is offline (or on another broker: tapping the PC
+    // still tries every broker).
+    return found;
+  }
+  return false;
+}
+async function probeSavedPcs(waitMs) {
+  const records = loadSavedPcs();
+  for (const record of records) {
+    savedOnline[record.peerId] = await probeSavedPc(record, waitMs);
+    renderSavedList();
+  }
+}
+/* Receive progress/list nodes are borrowed into the saved-PC card only
+   while that connection is up, then restored to the receive panel so a
+   normal (room) receive still shows progress and the file list. */
+let recvNodesHome = null;
+function moveRecvCardToSaved() {
+  const slot = $('saved-recv-slot');
+  const card = $('saved-recv-card');
+  if (!slot || !card) return;
+  const nodes = [$('recv-wait'), $('recv-progress-wrap'), $('recv-list')].filter(Boolean);
+  if (!recvNodesHome) {
+    recvNodesHome = nodes.map(node => ({ node, parent: node.parentNode || null, next: node.nextSibling || null }));
+  }
+  for (const node of nodes) slot.appendChild(node);
+  const wait = $('recv-wait');
+  if (wait) wait.textContent = 'PCからファイルが届くとここに表示されます。画面を開いたままにしてください。';
+  card.style.display = 'block';
+}
+function restoreRecvNodes() {
+  if (!recvNodesHome) return;
+  for (const { node, parent, next } of recvNodesHome) {
+    if (!parent) continue;
+    if (next && next.parentNode === parent && parent.insertBefore) parent.insertBefore(node, next);
+    else if (parent.appendChild) parent.appendChild(node);
+  }
+  recvNodesHome = null;
+}
+/* QR-less reconnect to a remembered PC. Mirrors the resident app's
+   PairConnector: presence heartbeat on secret-derived topics, deterministic
+   offerer, peer-id check on the offer and again on hello. Tries brokers in
+   order because the PC waits on the first broker it can reach. */
+async function connectSavedPc(record) {
+  const rec = sanitizePairingRecord(record);
+  if (!rec) { setStatus('覚えているPCの情報が壊れています。QRから覚え直してください', 'err'); return; }
+  resetRoomState();
+  role = 'send';
+  savedMode = rec;
+  savedConnecting = true;
+  savedAuthenticated = false;
+  savedAuthChallenge = null;
+  pairingLocked = true;
+  showPanel('send');
+  $('send-join').style.display = 'none';
+  $('send-step3').style.display = 'block';
+  $('file-input').disabled = true;
+  $('send-btn').disabled = true;
+  moveRecvCardToSaved();
+  const topicsPair = pairTopics(rec.pairId);
+  const offerer = isOfferer(myDeviceId(), rec.peerId);
+  for (const brokerUrl of BROKERS) {
+    setStatus(rec.peerName + ' に接続しています…', '');
+    mqtt = new MqttClient();
+    let beatTimer = null;
+    try {
+      await mqtt.connect([brokerUrl]);
+    } catch (e) {
+      mqtt = null;
+      continue;
+    }
+    pc = newPC();
+    remoteReady = false;
+    pendingCandidates = [];
+    if (offerer) setupDC(pc.createDataChannel('shun'));
+    else pc.ondatachannel = e => setupDC(e.channel);
+    pc.onicecandidate = e => {
+      if (e.candidate && mqtt) mqtt.publish(offerer ? topicsPair.iceOfferer : topicsPair.iceAnswerer, JSON.stringify(e.candidate));
+    };
+    mqtt.subscribe([topicsPair.presence, offerer ? topicsPair.answer : topicsPair.offer, offerer ? topicsPair.iceAnswerer : topicsPair.iceOfferer, topicsPair.ctrl]);
+    let sessionIdLocal = makeId();
+    let offerSentAt = 0;
+    let answeredId = null;
+    let presenceSeen = false;
+    const client = mqtt;
+    const pcLocal = pc;
+    client.onMessage(async (topic, payload) => {
+      try {
+        if (topic === topicsPair.presence) {
+          const m = JSON.parse(payload);
+          if (!presenceMessageOk(rec, m)) return;
+          presenceSeen = true;
+          savedOnline[rec.peerId] = true;
+          if (offerer && (!dc || dc.readyState !== 'open') && (!offerSentAt || Date.now() - offerSentAt > 8000)) {
+            offerSentAt = Date.now();
+            sessionIdLocal = makeId();
+            const offer = await pcLocal.createOffer();
+            await pcLocal.setLocalDescription(offer);
+            const sdp = pcLocal.localDescription.sdp;
+            const auth = signalAuth(rec.secret, { kind: 'offer', id: sessionIdLocal, senderId: myDeviceId(), recipientId: rec.peerId, senderSdp: sdp });
+            const code = await encodePayload({ v: 1, kind: 'offer', id: sessionIdLocal, sdp, deviceId: myDeviceId(), auth });
+            client.publish(topicsPair.offer, code);
+          }
+        } else if (topic === topicsPair.answer && offerer) {
+          const p = await decodePayload(payload);
+          // Answer must name the remembered PC and prove the secret.
+          if (p.kind === 'answer' && p.id === sessionIdLocal && answeredId !== p.id &&
+              p.deviceId === rec.peerId &&
+              signalAuthOk(rec.secret, { kind: 'answer', id: p.id, senderId: p.deviceId, recipientId: myDeviceId(), senderSdp: p.sdp, recipientSdp: pcLocal.localDescription && pcLocal.localDescription.sdp, auth: p.auth })) {
+            answeredId = p.id;
+            await pcLocal.setRemoteDescription({ type: 'answer', sdp: p.sdp });
+            await flushCandidates();
+          }
+        } else if (topic === topicsPair.offer && !offerer) {
+          const p = await decodePayload(payload);
+          if (p.kind !== 'offer' || p.deviceId !== rec.peerId) return;
+          if (!signalAuthOk(rec.secret, { kind: 'offer', id: p.id, senderId: p.deviceId, recipientId: myDeviceId(), senderSdp: p.sdp, auth: p.auth })) return;
+          if (answeredId === p.id) return;
+          answeredId = p.id;
+          await pcLocal.setRemoteDescription({ type: 'offer', sdp: p.sdp });
+          await flushCandidates();
+          const answer = await pcLocal.createAnswer();
+          await pcLocal.setLocalDescription(answer);
+          const sdp = pcLocal.localDescription.sdp;
+          const auth = signalAuth(rec.secret, { kind: 'answer', id: p.id, senderId: myDeviceId(), recipientId: rec.peerId, senderSdp: sdp, recipientSdp: p.sdp });
+          const code = await encodePayload({ v: 1, kind: 'answer', id: p.id, sdp, deviceId: myDeviceId(), auth });
+          client.publish(topicsPair.answer, code);
+        } else if (topic === topicsPair.iceOfferer || topic === topicsPair.iceAnswerer) {
+          await addRemoteCandidate(JSON.parse(payload));
+        }
+      } catch (e) { setStatus('エラー: ' + (e && e.message ? e.message : e), 'err'); }
+    });
+    const beat = () => { if (mqtt === client) { const ts = Date.now(); client.publish(topicsPair.presence, JSON.stringify({ deviceId: myDeviceId(), name: myDeviceName(), ts, auth: presenceProof(rec.secret, myDeviceId(), ts) })); } };
+    beat();
+    beatTimer = setInterval(beat, 2500);
+    const opened = await new Promise(resolve => {
+      const started = Date.now();
+      const poll = setInterval(() => {
+        if (dc && dc.readyState === 'open') { clearInterval(poll); resolve(true); }
+        // Once presence is heard the PC is on this broker: give ICE/TURN
+        // time to finish instead of abandoning to the next broker.
+        else if (Date.now() - started > (presenceSeen ? 25000 : 9000)) { clearInterval(poll); resolve(false); }
+      }, 200);
+    });
+    clearInterval(beatTimer);
+    if (opened) { savedConnecting = false; return; }
+    // Not on this broker (or offline): clean up and try the next one.
+    // Detach the channel first so its close cannot clear savedMode or
+    // disturb the next broker attempt.
+    try { client.close(); } catch (e) {}
+    if (mqtt === client) mqtt = null;
+    if (dc) { try { dc.onclose = null; dc.onopen = null; dc.onmessage = null; } catch (e) {} }
+    dc = null;
+    savedAuthenticated = false;
+    savedAuthChallenge = null;
+    clearSavedAuthTimer();
+    try { pcLocal.close(); } catch (e) {}
+    if (pc === pcLocal) pc = null;
+    remoteReady = false;
+    pendingCandidates = [];
+  }
+  savedConnecting = false;
+  savedMode = null;
+  savedAuthenticated = false;
+  savedAuthChallenge = null;
+  restoreRecvNodes();
+  const savedCard = $('saved-recv-card'); if (savedCard) savedCard.style.display = 'none';
+  savedOnline[rec.peerId] = false;
+  renderSavedList();
+  setStatus(rec.peerName + ' が見つかりません。PCでシュン転送が起動しているか確認して、もう一度タップしてください', 'err');
 }
 
 /* ---- Legacy fallback (QR two-round) ---- */
@@ -2161,6 +2921,10 @@ function init() {
     updateStagedUI();
     setStatus('送信待ちを消しました', '');
   });
+  $('btn-pair-remember').addEventListener('click', () => requestRememberPc());
+  $('btn-pair-forget').addEventListener('click', () => { if (nativePeer) forgetPc(nativePeer.deviceId); });
+  $('btn-saved-refresh').addEventListener('click', () => { probeSavedPcs(); });
+  renderSavedList();
   setupDragDrop();
   document.addEventListener('visibilitychange', () => {
     if (transferActive && document.visibilityState === 'visible' && !wakeLock) acquireWakeLock();
@@ -2171,6 +2935,7 @@ function init() {
   const bParam = params.get('b');
   const pinned = (bParam !== null && /^\d+$/.test(bParam)) ? parseInt(bParam, 10) : -1;
   if (room) startSend(room, pinned);
+  else if (loadSavedPcs().length) probeSavedPcs();
 }
 if (typeof document !== 'undefined') {
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
