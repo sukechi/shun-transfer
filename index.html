@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="shun-version" content="2026-12-14-pc-pairing2-auth">
+<meta name="shun-version" content="2026-12-14-share-flow1">
 <title>シュン転送 — 端末同士でAirDrop風にファイルを送る</title>
 <style>
   * { box-sizing: border-box; }
@@ -82,6 +82,10 @@
   </div>
 
   <section id="panel-home">
+    <div class="card" id="share-card" style="display:none;margin-bottom:14px">
+      <h2>共有したファイルを送る</h2>
+      <p class="note" id="share-note">送り先のPCをタップしてください。ファイル選択が開くので、「シュン転送」フォルダのファイルをタップすると自動で送ります。</p>
+    </div>
     <div class="big-btns">
       <button id="btn-send-mode">送る</button>
       <button id="btn-recv-mode">受け取る</button>
@@ -115,6 +119,11 @@
       <p class="note" id="staged-note">接続できたら自動で送ります。</p>
       <ul class="files" id="staged-list"></ul>
       <div class="row"><button id="btn-clear-staged" class="ghost">送信待ちを消す</button></div>
+    </div>
+    <div class="card" id="share-retry-card" style="display:none">
+      <h2>共有したファイルを選ぶ</h2>
+      <p class="note">「シュン転送」フォルダのファイルをタップすると、接続でき次第自動で送ります。</p>
+      <div class="row"><button id="btn-share-pick">ファイルを選ぶ</button></div>
     </div>
     <div class="card" id="send-step3" style="display:none">
       <div class="step">STEP 2</div>
@@ -195,6 +204,7 @@
   <p class="note">うまくいかないとき: 制限の強いネットワークでは失敗する場合があります。テザリングや自宅Wi-Fiで試してください。大きな動画は保存先フォルダを選ぶと確実です（WindowsのChrome / Edge）。</p>
   <p class="note" id="app-version"></p>
 </div>
+<input type="file" id="share-file-input" multiple style="display:none">
 <div id="drop-overlay"><div id="drop-overlay-box"><p id="drop-overlay-text">落とすと送信します</p><p id="drop-overlay-sub">ファイルは圧縮せず、そのまま送ります</p></div></div>
 <script>
 
@@ -316,7 +326,7 @@ function progressSuffix(doneBytes, totalBytes, startedAt) {
   return sp ? '（' + sp + (eta ? '・' + eta : '') + '）' : '';
 }
 /* --- Save-to-folder (File System Access API) helpers --- */
-const APP_VERSION = '2026-12-14 PC記憶・本人確認版';
+const APP_VERSION = '2026-12-14 共有フロー版';
 const MEMORY_MODE_WARN_BYTES = 200 * 1024 * 1024;
 function isIOSDevice() {
   return typeof navigator !== 'undefined' && /iPhone|iPad|iPod/.test(navigator.userAgent || '');
@@ -1332,6 +1342,28 @@ let brokerIndex = -1, offerCode = null, answeredOffer = false, joinTimer = null,
 const pendingAcks = new Map();
 let wakeLock = null, transferActive = false;
 let stagedFiles = [];
+/* Share flow (#shared): opened from an iOS Shortcut after sharing a file.
+   The shortcut saved the file into the 「シュン転送」 folder; tapping a
+   remembered PC opens the file picker in the same tap (browser rules:
+   pickers only open from a user gesture) while the connection starts in
+   the background. Picked files join the staged queue and auto-send once
+   connected + authenticated. Normal mode is untouched. */
+function isShareMode() {
+  return typeof location !== 'undefined' && location.hash === '#shared';
+}
+let sharePicking = false; // picker opened from a share-flow tap, awaiting result
+function openSharePicker() {
+  const input = $('share-file-input');
+  if (!input) return;
+  sharePicking = true;
+  input.value = '';
+  input.click();
+}
+function updateShareRetryCard() {
+  const card = $('share-retry-card');
+  if (!card) return;
+  card.style.display = (isShareMode() && savedMode && !stagedFiles.length) ? 'block' : 'none';
+}
 let savedMode = null; // remembered-PC record while connected QR-less
 let savedAuthenticated = false; // peer proved the pairing secret (hello)
 let savedAuthChallenge = null; // fresh challenge we sent in our hello
@@ -1964,6 +1996,7 @@ function extractDroppedFiles(dt) {
   return { files: Array.from(dt.files || []), skippedFolders };
 }
 function updateStagedUI() {
+  updateShareRetryCard();
   const card = $('staged-card');
   if (!card) return;
   card.style.display = stagedFiles.length ? 'block' : 'none';
@@ -2517,7 +2550,10 @@ function renderSavedList() {
     const label = document.createElement('span');
     label.textContent = record.peerName + '（' + (savedOnline[record.peerId] === true ? 'オンライン' : savedOnline[record.peerId] === false ? 'オフライン' : '確認中') + '）';
     main.appendChild(label);
-    main.addEventListener('click', () => guard(connectSavedPc)(record));
+    main.addEventListener('click', () => {
+      if (isShareMode() && !stagedFiles.length) openSharePicker();
+      guard(connectSavedPc)(record);
+    });
     li.appendChild(main);
     const forget = document.createElement('button');
     forget.className = 'ghost pc-forget';
@@ -2605,6 +2641,7 @@ async function connectSavedPc(record) {
   $('send-step3').style.display = 'block';
   $('file-input').disabled = true;
   $('send-btn').disabled = true;
+  updateShareRetryCard();
   moveRecvCardToSaved();
   const topicsPair = pairTopics(rec.pairId);
   const offerer = isOfferer(myDeviceId(), rec.peerId);
@@ -2716,6 +2753,7 @@ async function connectSavedPc(record) {
   const savedCard = $('saved-recv-card'); if (savedCard) savedCard.style.display = 'none';
   savedOnline[rec.peerId] = false;
   renderSavedList();
+  if (isShareMode()) { showPanel('home'); updateShareRetryCard(); }
   setStatus(rec.peerName + ' が見つかりません。PCでシュン転送が起動しているか確認して、もう一度タップしてください', 'err');
 }
 
@@ -2924,6 +2962,39 @@ function init() {
   $('btn-pair-remember').addEventListener('click', () => requestRememberPc());
   $('btn-pair-forget').addEventListener('click', () => { if (nativePeer) forgetPc(nativePeer.deviceId); });
   $('btn-saved-refresh').addEventListener('click', () => { probeSavedPcs(); });
+  if (isShareMode()) {
+    const shareCard = $('share-card');
+    if (shareCard) shareCard.style.display = 'block';
+    if (!loadSavedPcs().length) {
+      const note = $('share-note');
+      if (note) note.textContent = '覚えているPCがありません。「送る」からQRか部屋コードで接続してください。PCと一度つないで覚えさせると、次回からここで送れます。';
+    }
+    setStatus('共有したファイルを送ります。送り先を選んでください', '');
+  }
+  const shareInput = $('share-file-input');
+  if (shareInput) {
+    shareInput.addEventListener('change', () => {
+      const picked = Array.from(shareInput.files || []);
+      sharePicking = false;
+      if (!picked.length) return;
+      stagedFiles.push(...picked);
+      updateStagedUI();
+      if (dc && dc.readyState === 'open' && savedTransferReady()) {
+        setStatus('選んだファイルを送ります', 'ok');
+        guard(drainSendQueue)();
+      } else {
+        setStatus('ファイルを準備しました（' + stagedFiles.length + '件）。接続できたら自動で送ります', 'ok');
+      }
+    });
+    shareInput.addEventListener('cancel', () => {
+      if (!sharePicking) return;
+      sharePicking = false;
+      if (!stagedFiles.length) setStatus('ファイルが選ばれていません。「ファイルを選ぶ」から「シュン転送」フォルダのファイルを選んでください', 'err');
+      updateShareRetryCard();
+    });
+  }
+  const sharePickBtn = $('btn-share-pick');
+  if (sharePickBtn) sharePickBtn.addEventListener('click', () => openSharePicker());
   renderSavedList();
   setupDragDrop();
   document.addEventListener('visibilitychange', () => {
