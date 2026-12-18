@@ -1179,7 +1179,8 @@ function verificationCode(localSdp, remoteSdp) {
   if (!a || !b) return '';
   const pair = [a, b].sort().join(':');
   const hex = sha256HexOfString('shun-verify:' + pair);
-  return String(parseInt(hex.slice(0, 8), 16) % 1000000).padStart(6, '0');
+  // 10 digits (~33 bits); must stay identical to the native app's protocol.js.
+  return String(parseInt(hex.slice(0, 10), 16) % 10000000000).padStart(10, '0');
 }
 const PAIRING_MAX_RECORDS = 8;
 function isValidPeerId(id) {
@@ -2566,7 +2567,7 @@ function showPairCard() {
     $('pair-title').textContent = nativePeer.name + ' の承認待ちです';
     $('pair-note').textContent = 'PCの画面と数字が同じか確認して、PC側で承認してください。';
     const code = verificationCode(pc && pc.localDescription && pc.localDescription.sdp, pc && pc.remoteDescription && pc.remoteDescription.sdp);
-    $('pair-code').textContent = code || '------';
+    $('pair-code').textContent = code || '----------';
     $('pair-code').style.display = 'block';
     $('btn-pair-remember').style.display = 'none';
     $('btn-pair-forget').style.display = 'none';
