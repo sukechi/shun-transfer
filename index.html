@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="shun-version" content="2026-12-14-speed1">
+<meta name="shun-version" content="2026-12-18-v022">
 <title>シュン転送 — 端末同士でAirDrop風にファイルを送る</title>
 <style>
   * { box-sizing: border-box; }
@@ -326,7 +326,7 @@ function progressSuffix(doneBytes, totalBytes, startedAt) {
   return sp ? '（' + sp + (eta ? '・' + eta : '') + '）' : '';
 }
 /* --- Save-to-folder (File System Access API) helpers --- */
-const APP_VERSION = '2026-12-14 速度改善版';
+const APP_VERSION = '2026-12-18 v0.2.2対応版';
 const MEMORY_MODE_WARN_BYTES = 200 * 1024 * 1024;
 function isIOSDevice() {
   return typeof navigator !== 'undefined' && /iPhone|iPad|iPod/.test(navigator.userAgent || '');
