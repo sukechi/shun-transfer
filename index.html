@@ -3,7 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="shun-version" content="2026-12-18-v022">
+<meta name="shun-version" content="2026-12-19-pwa-v022">
+<meta name="theme-color" content="#0b0e13">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="シュン転送">
 <title>シュン転送 — 端末同士でAirDrop風にファイルを送る</title>
 <style>
   * { box-sizing: border-box; }
@@ -326,7 +333,7 @@ function progressSuffix(doneBytes, totalBytes, startedAt) {
   return sp ? '（' + sp + (eta ? '・' + eta : '') + '）' : '';
 }
 /* --- Save-to-folder (File System Access API) helpers --- */
-const APP_VERSION = '2026-12-18 v0.2.2対応版';
+const APP_VERSION = '2026-12-19 PWA版（v0.2.2対応）';
 const MEMORY_MODE_WARN_BYTES = 200 * 1024 * 1024;
 function isIOSDevice() {
   return typeof navigator !== 'undefined' && /iPhone|iPad|iPod/.test(navigator.userAgent || '');
@@ -3109,6 +3116,10 @@ function init() {
 if (typeof document !== 'undefined') {
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
   else init();
+}
+// PWA: Service Worker登録（オフライン起動用。通信には干渉しない）
+if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && location.protocol === 'https:') {
+  window.addEventListener('load', () => { navigator.serviceWorker.register('sw.js').catch(() => {}); });
 }
 
 </script>
